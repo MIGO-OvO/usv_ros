@@ -155,6 +155,55 @@ class AutomationPolicyPersistenceTests(unittest.TestCase):
             self.assertEqual(reloaded.get_json()['automation_policy'], {'legacy_extension': 'retained'})
         self.assertEqual(self.make_manager().get()['automation_policy'], {'legacy_extension': 'retained'})
 
+    def test_default_waypoint_sampling_is_empty_and_inherits_global_loops(self):
+        manager = self.make_manager()
+        self.assertEqual(manager.get()['waypoint_sampling'], {})
+        self.assertTrue(manager.update({'sampling_sequence': {'steps': [{'name': 's'}], 'loop_count': 30}}))
+        reloaded = self.make_manager().get()
+        self.assertEqual(reloaded['sampling_sequence']['loop_count'], 30)
+        self.assertEqual(reloaded['waypoint_sampling'], {})
+
+    def test_global_loop_update_propagates_to_default_waypoints_but_preserves_custom_ones(self):
+        manager = self.make_manager()
+        self.assertTrue(manager.update({
+            'sampling_sequence': {'steps': [{'name': 's'}], 'loop_count': 1},
+            'waypoint_sampling': {
+                '0': {'enabled': True, 'loop_count': 1, 'retry_count': 0, 'hold_before_sampling_s': 3.0, 'on_fail': 'LOITER'},
+                '1': {'enabled': True, 'loop_count': 1, 'retry_count': 0, 'hold_before_sampling_s': 3.0, 'on_fail': 'LOITER'},
+                '2': {'enabled': True, 'loop_count': 4, 'retry_count': 0, 'hold_before_sampling_s': 3.0, 'on_fail': 'LOITER'},
+            },
+        }))
+        self.assertTrue(manager.update({'sampling_sequence': {'steps': [{'name': 's'}], 'loop_count': 30}}))
+        wp = self.make_manager().get()['waypoint_sampling']
+        self.assertEqual(wp['0']['loop_count'], 30)
+        self.assertEqual(wp['1']['loop_count'], 30)
+        self.assertEqual(wp['2']['loop_count'], 4)
+
+        self.assertTrue(manager.update({'sampling_sequence': {'steps': [{'name': 's'}], 'loop_count': 15}}))
+        wp = self.make_manager().get()['waypoint_sampling']
+        self.assertEqual(wp['0']['loop_count'], 15)
+        self.assertEqual(wp['1']['loop_count'], 15)
+        self.assertEqual(wp['2']['loop_count'], 4)
+
+    def test_load_repairs_legacy_one_loop_waypoint_placeholders_and_persists(self):
+        legacy = {
+            'sampling_sequence': {'steps': [{'name': 's'}], 'loop_count': 30},
+            'waypoint_sampling': {
+                str(i): {'enabled': True, 'loop_count': 1, 'retry_count': 0, 'hold_before_sampling_s': 3.0, 'on_fail': 'LOITER'}
+                for i in range(6)
+            },
+        }
+        with open(self.config_file, 'w', encoding='utf-8') as handle:
+            json.dump(legacy, handle)
+        manager = self.make_manager()
+        loaded = manager.get()
+        for i in range(6):
+            self.assertEqual(loaded['waypoint_sampling'][str(i)]['loop_count'], 30)
+        with open(self.config_file, 'r', encoding='utf-8') as handle:
+            persisted = json.load(handle)
+        for i in range(6):
+            self.assertEqual(persisted['waypoint_sampling'][str(i)]['loop_count'], 30)
+
 
 if __name__ == '__main__':
     unittest.main()

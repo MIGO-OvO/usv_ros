@@ -105,6 +105,28 @@ class PayloadStatusArbitrationTests(unittest.TestCase):
             self.mission('HOLD_NO_MISSION:0')
             self.assertEqual(self.transmitted_status(), 0)
 
+    def test_navigating_and_surveying_do_not_flap_with_stopped_controller_heartbeat(self):
+        cases = (
+            ('NAVIGATING:1', 5),
+            ('WAYPOINT_REACHED:1', 6),
+            ('HOLDING:1', 7),
+            ('RESUMING_AUTO:1', 10),
+            ('SURVEYING:5.0', 14),
+        )
+        for mission_state, expected in cases:
+            for controller_status in ('stopped', 'idle'):
+                with self.subTest(mission_state=mission_state, controller_status=controller_status):
+                    observed = []
+                    with patch.object(self.module.time, 'monotonic', return_value=100.0):
+                        self.mission(mission_state)
+                        observed.append(self.transmitted_status())
+                        for _ in range(3):
+                            self.automation(controller_status, running=False, paused=False, serial_connected=True)
+                            observed.append(self.transmitted_status())
+                            self.mission(mission_state)
+                            observed.append(self.transmitted_status())
+                    self.assertEqual(observed, [expected] * len(observed))
+
 
 if __name__ == '__main__':
     unittest.main()

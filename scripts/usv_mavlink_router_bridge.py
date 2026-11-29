@@ -488,8 +488,12 @@ class USVMavlinkRouterBridge(object):
 
         last_state = getattr(self, "_last_mission_state", "IDLE")
         automation_at = self._field_received_at.get('USV_STEP', float('-inf'))
+        sampling_state = last_state in (
+            "IDLE", "HOLD_NO_MISSION", "WAITING_STABLE", "SAMPLING",
+            "DETECTING", "SAMPLING_DONE", "PAUSED",
+        )
         if (self._automation_failed or self._automation_preflight_active
-                or self._automation_paused or last_state in ("IDLE", "HOLD_NO_MISSION", "SAMPLING", "SAMPLING_DONE", "PAUSED")):
+                or self._automation_paused or sampling_state):
             self._field_received_at['USV_STAT'] = automation_at
         if self._controller_unavailable:
             self._status_code = self._MISSION_STATE_CODES['FAILED']
@@ -508,15 +512,11 @@ class USVMavlinkRouterBridge(object):
         elif self._automation_running and last_state in ("IDLE", "HOLD_NO_MISSION", "SAMPLING", "SAMPLING_DONE", "PAUSED"):
             self._status_code = self._MISSION_STATE_CODES["SAMPLING"]
         elif not self._automation_running:
-            sampling_state = last_state in ("IDLE", "HOLD_NO_MISSION", "SAMPLING", "SAMPLING_DONE", "PAUSED")
-            # An explicit, completed stop is the current device state. The
-            # previous failure stays visible through terminal_reason and the
-            # request ledger, but it must not pin USV_STAT to FAILED forever:
-            # gating on last_state here left the operator locked out after a
-            # run that ended during preparation.
+            # An explicit, completed stop resets sampling/preparation states to
+            # IDLE without overwriting active navigation or surveying stages.
             run_stopped = (terminal_status and not self._automation_paused
                            and getattr(self, "_fcu_sample_id", 0) <= 0)
-            if run_stopped and (sampling_state or "stop" in status_text):
+            if run_stopped and sampling_state:
                 self._last_mission_state = "IDLE"
                 self._status_code = self._MISSION_STATE_CODES["IDLE"]
             elif last_state in ("IDLE", "HOLD_NO_MISSION"):

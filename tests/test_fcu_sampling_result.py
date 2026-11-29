@@ -399,6 +399,30 @@ class FCUSamplingResultTests(unittest.TestCase):
         self.assert_no_done()
         self.assertEqual(self.results()[0]['outcome'], 'failed')
 
+    def test_waypoint_build_steps_inherits_global_loops_and_repairs_legacy_placeholders(self):
+        import tempfile
+        from pathlib import Path
+
+        build = self.trigger_module.MAVLinkTriggerNode._build_steps_payload.__get__(self.node)
+        legacy = {
+            'sampling_sequence': {'steps': [{'name': 'test'}], 'loop_count': 30},
+            'waypoint_sampling': {
+                str(i): {'enabled': True, 'loop_count': 1, 'retry_count': 0, 'hold_before_sampling_s': 3.0, 'on_fail': 'LOITER'}
+                for i in range(6)
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / 'sampling_config.json'
+            cfg_path.write_text(json.dumps(legacy), encoding='utf-8')
+            with patch.object(self.trigger_module, 'CONFIG_FILE', str(cfg_path)):
+                loaded = self.trigger_module.MAVLinkTriggerNode._load_config(self.node)
+            for idx in range(6):
+                payload = build(loaded, waypoint_seq=idx * 2 + 1, waypoint_index=idx)
+                self.assertEqual(payload['loop_count'], 30)
+
+        empty_wp_cfg = {'sampling_sequence': {'steps': [{'name': 'test'}], 'loop_count': 30}, 'waypoint_sampling': {}}
+        self.assertEqual(build(empty_wp_cfg, waypoint_seq=3, waypoint_index=1)['loop_count'], 30)
+
 
 if __name__ == '__main__':
     unittest.main()

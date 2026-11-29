@@ -1655,15 +1655,7 @@ DEFAULT_CONFIG = {
             }
         ]
     },
-    "waypoint_sampling": {
-        "0": {
-            "enabled": True,
-            "loop_count": 1,
-            "retry_count": 0,
-            "hold_before_sampling_s": 3.0,
-            "on_fail": "LOITER"
-        }
-    },
+    "waypoint_sampling": {},
     "sampling": {
         "sample_timeout_s": 0.0
     },
@@ -1790,8 +1782,29 @@ class ConfigManager(object):
         return normalized
 
     @staticmethod
-    def _normalize_waypoint_sampling(data):
+    def _is_unmodified_default_waypoint_item(item):
+        """Return whether a waypoint rule still matches the legacy 1-loop template."""
+        if not isinstance(item, dict):
+            return False
+        try:
+            hold = float(item.get('hold_before_sampling_s', 3.0))
+        except (TypeError, ValueError):
+            return False
+        loops = item.get('loop_count')
+        retries = item.get('retry_count', 0)
+        return (bool(item.get('enabled', True)) is True
+                and not isinstance(loops, bool) and loops == 1
+                and not isinstance(retries, bool) and retries == 0
+                and hold == 3.0
+                and str(item.get('on_fail', 'LOITER')).strip().upper() == 'LOITER')
+
+    @staticmethod
+    def _normalize_waypoint_sampling(data, default_loop_count=1):
         normalized = {}
+        try:
+            fallback_loops = max(0, int(default_loop_count if default_loop_count not in (None, '') else 1))
+        except (TypeError, ValueError):
+            fallback_loops = 1
         raw = data if isinstance(data, dict) else {}
         for key, value in raw.items():
             try:
@@ -1800,10 +1813,10 @@ class ConfigManager(object):
                 continue
             item = dict(value or {}) if isinstance(value, dict) else {}
             try:
-                raw_loop_count = item.get('loop_count', 1)
-                loop_count = int(raw_loop_count if raw_loop_count not in (None, '') else 1)
+                raw_loop_count = item.get('loop_count')
+                loop_count = int(raw_loop_count if raw_loop_count not in (None, '') else fallback_loops)
             except (TypeError, ValueError):
-                loop_count = 1
+                loop_count = fallback_loops
             try:
                 retry_count = int(item.get('retry_count', 0) or 0)
             except (TypeError, ValueError):
@@ -1912,13 +1925,25 @@ class ConfigManager(object):
         with self._lock:
             return self._load_locked()
 
+    def _repair_legacy_default_waypoint_loops_locked(self):
+        """Sync legacy unmodified 1-loop waypoint placeholders to the global loop count."""
+        global_loops = self.config.get('sampling_sequence', {}).get('loop_count', 1)
+        wp_cfg = self.config.get('waypoint_sampling', {})
+        if (global_loops != 1 and wp_cfg
+                and all(self._is_unmodified_default_waypoint_item(item) for item in wp_cfg.values())):
+            for item in wp_cfg.values():
+                item['loop_count'] = global_loops
+            return True
+        return False
+
     def _load_locked(self):
         try:
             if os.path.exists(self.config_file):
                 with open(self.config_file, 'r', encoding='utf-8') as f:
                     loaded = json.load(f)
                     self._merge_config(loaded)
-                if not self._same_persisted_lab_config(loaded, self.config):
+                repaired = self._repair_legacy_default_waypoint_loops_locked()
+                if repaired or not self._same_persisted_lab_config(loaded, self.config):
                     self.save()
                 return True
         except (OSError, ValueError, ModelParseError, CoordinateError) as e:
@@ -1940,7 +1965,8 @@ class ConfigManager(object):
                 self.config.get('pump_settings', {})
             )
             self.config['waypoint_sampling'] = self._normalize_waypoint_sampling(
-                self.config.get('waypoint_sampling', {})
+                self.config.get('waypoint_sampling', {}),
+                default_loop_count=self.config['sampling_sequence']['loop_count'],
             )
             self.config['sampling'] = self._normalize_sampling(
                 self.config.get('sampling', {})
@@ -2007,7 +2033,8 @@ class ConfigManager(object):
             self.config.get('sampling_sequence', {})
         )
         self.config['waypoint_sampling'] = self._normalize_waypoint_sampling(
-            self.config.get('waypoint_sampling', {})
+            self.config.get('waypoint_sampling', {}),
+            default_loop_count=self.config['sampling_sequence']['loop_count'],
         )
         self.config['sampling'] = self._normalize_sampling(
             self.config.get('sampling', {})
@@ -2066,7 +2093,18 @@ class ConfigManager(object):
                 raise ValueError('automation_policy must be an object')
         previous = copy.deepcopy(self.config)
         try:
+            old_loops = previous.get('sampling_sequence', {}).get('loop_count', 1)
             self._merge_config(data)
+            if ('sampling_sequence' in data and isinstance(data['sampling_sequence'], dict)
+                    and 'loop_count' in data['sampling_sequence']
+                    and 'waypoint_sampling' not in data):
+                new_loops = self.config.get('sampling_sequence', {}).get('loop_count', 1)
+                if new_loops != old_loops:
+                    for item in self.config.get('waypoint_sampling', {}).values():
+                        if isinstance(item, dict) and (
+                                item.get('loop_count') == old_loops
+                                or self._is_unmodified_default_waypoint_item(item)):
+                            item['loop_count'] = new_loops
             if self.save():
                 return True
         except Exception:
@@ -2089,7 +2127,8 @@ class ConfigManager(object):
             self.config.get('pump_settings', {})
         )
         self.config['waypoint_sampling'] = self._normalize_waypoint_sampling(
-            self.config.get('waypoint_sampling', {})
+            self.config.get('waypoint_sampling', {}),
+            default_loop_count=self.config['sampling_sequence']['loop_count'],
         )
         self.config['sampling'] = self._normalize_sampling(
             self.config.get('sampling', {})
@@ -2123,7 +2162,8 @@ class ConfigManager(object):
             config.get('pump_settings', {})
         )
         config['waypoint_sampling'] = self._normalize_waypoint_sampling(
-            config.get('waypoint_sampling', {})
+            config.get('waypoint_sampling', {}),
+            default_loop_count=config['sampling_sequence']['loop_count'],
         )
         config['sampling'] = self._normalize_sampling(
             config.get('sampling', {})
@@ -5197,7 +5237,10 @@ class WebConfigServer(object):
             data = json_object()
             if data is None:
                 return jsonify({"success": False, "message": "请求体应为 JSON 对象"}), 400
-            normalized = ConfigManager._normalize_waypoint_sampling(data)
+            config = self.config_manager.get()
+            global_loops = config.get('sampling_sequence', {}).get('loop_count', 1)
+            normalized = ConfigManager._normalize_waypoint_sampling(
+                data, default_loop_count=global_loops)
             if self.config_manager.update({'waypoint_sampling': normalized}):
                 self._add_log("航点采样配置已保存", "success")
                 return jsonify({"success": True, "message": "航点采样配置已保存", "data": normalized})
@@ -5230,7 +5273,9 @@ class WebConfigServer(object):
             config = self.config_manager.get()
             wp_cfg = dict(config.get('waypoint_sampling', {}))
             wp_cfg[seq_key] = data
-            normalized = ConfigManager._normalize_waypoint_sampling(wp_cfg)
+            global_loops = config.get('sampling_sequence', {}).get('loop_count', 1)
+            normalized = ConfigManager._normalize_waypoint_sampling(
+                wp_cfg, default_loop_count=global_loops)
             if self.config_manager.update({'waypoint_sampling': normalized}):
                 self._add_log(f"航点 {seq_key} 采样配置已保存", "success")
                 return jsonify({"success": True, "message": "已保存", "data": normalized.get(seq_key)})
@@ -5275,13 +5320,14 @@ class WebConfigServer(object):
 
                 config = self.config_manager.get()
                 wp_cfg = dict(config.get('waypoint_sampling', {}))
+                global_loops = int(
+                    config.get('sampling_sequence', {}).get('loop_count', 1)
+                    if config.get('sampling_sequence', {}).get('loop_count', 1) not in (None, '')
+                    else 1
+                )
                 default_item = {
                     'enabled': True,
-                    'loop_count': int(
-                        config.get('sampling_sequence', {}).get('loop_count', 1)
-                        if config.get('sampling_sequence', {}).get('loop_count', 1) not in (None, '')
-                        else 1
-                    ),
+                    'loop_count': global_loops,
                     'retry_count': 0,
                     'hold_before_sampling_s': 3.0,
                     'on_fail': 'LOITER',
@@ -5292,13 +5338,16 @@ class WebConfigServer(object):
                     if seq_key not in wp_cfg:
                         wp_cfg[seq_key] = dict(default_item)
                         synced += 1
+                    elif global_loops != 1 and ConfigManager._is_unmodified_default_waypoint_item(wp_cfg[seq_key]):
+                        wp_cfg[seq_key] = dict(wp_cfg[seq_key], loop_count=global_loops)
 
                 valid_keys = {str(seq) for seq in range(nav_count)}
                 removed_keys = [k for k in list(wp_cfg.keys()) if k not in valid_keys]
                 for k in removed_keys:
                     del wp_cfg[k]
 
-                normalized = ConfigManager._normalize_waypoint_sampling(wp_cfg)
+                normalized = ConfigManager._normalize_waypoint_sampling(
+                    wp_cfg, default_loop_count=global_loops)
                 if not self.config_manager.update({'waypoint_sampling': normalized}):
                     return jsonify(success=False, message="航点配置保存失败"), 500
                 self._add_log("已从飞控同步 %d 个航点采样配置" % nav_count, "success")
@@ -5349,7 +5398,13 @@ class WebConfigServer(object):
             if 'sampling_sequence' in data and isinstance(data['sampling_sequence'], dict):
                 patch['sampling_sequence'] = data['sampling_sequence']
             if 'waypoint_sampling' in data and isinstance(data['waypoint_sampling'], dict):
-                patch['waypoint_sampling'] = ConfigManager._normalize_waypoint_sampling(data['waypoint_sampling'])
+                seq_source = (ConfigManager._normalize_sampling_sequence(data['sampling_sequence'])
+                              if 'sampling_sequence' in patch
+                              else self.config_manager.get().get('sampling_sequence', {}))
+                patch['waypoint_sampling'] = ConfigManager._normalize_waypoint_sampling(
+                    data['waypoint_sampling'],
+                    default_loop_count=seq_source.get('loop_count', 1),
+                )
             if 'automation_policy' in data:
                 policy = data['automation_policy']
                 if not isinstance(policy, dict):
@@ -6518,7 +6573,10 @@ class WebConfigServer(object):
                         normalized_sequence = ConfigManager._normalize_sampling_sequence(sampling_sequence)
                         config_patch['sampling_sequence'] = normalized_sequence
                     if isinstance(waypoint_sampling, dict):
-                        config_patch['waypoint_sampling'] = ConfigManager._normalize_waypoint_sampling(waypoint_sampling)
+                        default_loops = (config_patch.get('sampling_sequence')
+                                         or self.config_manager.get().get('sampling_sequence', {})).get('loop_count', 1)
+                        config_patch['waypoint_sampling'] = ConfigManager._normalize_waypoint_sampling(
+                            waypoint_sampling, default_loop_count=default_loops)
                     if 'pump_settings' in request_data:
                         if not isinstance(request_data['pump_settings'], dict):
                             return jsonify(success=False, message='pump_settings 应为对象'), 400

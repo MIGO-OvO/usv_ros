@@ -104,6 +104,7 @@ SPECTRO_INIT_ATTEMPTS = 3
 SPECTRO_RETRY_BACKOFF_S = 0.15
 SPECTRO_COLD_FIRST_FRAME_S = 4.0
 SERIAL_RECOVERY_INTERVAL_S = 5.0
+SERIAL_RX_SILENCE_TIMEOUT_S = 5.0
 
 # 统一 terminal reason 枚举：自动化任务结束的唯一权威原因来源。
 # completed 仅由引擎正常跑完触发；其余终止路径都必须给出对应 reason。
@@ -235,9 +236,11 @@ class PumpSerialReader(object):
     支持文本响应和多种二进制数据包的混合协议解析。
     """
 
-    def __init__(self, serial_conn):
+    def __init__(self, serial_conn, rx_silence_timeout=None):
         """初始化串口读取器。"""
         self.serial_conn = serial_conn
+        self.rx_silence_timeout = rx_silence_timeout
+        self.last_rx_monotonic = None
         self.running = False
         self.read_thread = None
 
@@ -263,6 +266,7 @@ class PumpSerialReader(object):
         self.on_health_received = on_health
         self.on_text_received = on_text
         self.on_error = on_error
+        self.last_rx_monotonic = time.monotonic()
         self.running = True
         self.read_thread = threading.Thread(target=self._read_loop, daemon=True)
         self.read_thread.start()
@@ -280,9 +284,18 @@ class PumpSerialReader(object):
         while self.running and not rospy.is_shutdown():
             try:
                 if self.serial_conn and self.serial_conn.is_open:
-                    if self.serial_conn.in_waiting > 0:
-                        raw_data = self.serial_conn.read(self.serial_conn.in_waiting)
-                        self._process_data(raw_data)
+                    waiting = self.serial_conn.in_waiting
+                    if waiting > 0:
+                        raw_data = self.serial_conn.read(waiting)
+                        if raw_data:
+                            self.last_rx_monotonic = time.monotonic()
+                            self._process_data(raw_data)
+                    elif (self.rx_silence_timeout is not None
+                          and self.last_rx_monotonic is not None
+                          and time.monotonic() - self.last_rx_monotonic > self.rx_silence_timeout):
+                        raise serial.SerialException(
+                            "detector serial RX silence timeout (>{:.1f}s)".format(self.rx_silence_timeout)
+                        )
                 rospy.sleep(0.005)
             except (serial.SerialException, OSError) as e:
                 rospy.logerr("Serial read error: %s", str(e))
@@ -544,6 +557,10 @@ class PumpControlNode(object):
             '~pid_wait_timeout', rospy.get_param('/automation/pid_wait_timeout', 610.0)))
         if not math.isfinite(self.pid_wait_timeout) or not 1.0 <= self.pid_wait_timeout <= 1800.0:
             raise ValueError('pid_wait_timeout must be finite and in [1, 1800] seconds')
+        self.serial_rx_silence_timeout = float(rospy.get_param(
+            '~serial_rx_silence_timeout', SERIAL_RX_SILENCE_TIMEOUT_S))
+        if not math.isfinite(self.serial_rx_silence_timeout) or self.serial_rx_silence_timeout < 3.0:
+            raise ValueError('serial_rx_silence_timeout must be finite and >= 3.0 seconds')
 
         self.i2c_mapping = rospy.get_param('~i2c_mapping', rospy.get_param('/i2c_mapping', DEFAULT_I2C_MAPPING))
         self.spectro_config = rospy.get_param('~spectrometer', rospy.get_param('/spectrometer', DEFAULT_SPECTRO_CONFIG))
@@ -790,7 +807,8 @@ class PumpControlNode(object):
             self._publish_injection_pump_status()
 
             # 启动读取器
-            self.serial_reader = PumpSerialReader(self.serial_conn)
+            self.serial_reader = PumpSerialReader(
+                self.serial_conn, rx_silence_timeout=self.serial_rx_silence_timeout)
             reader_connection = self.serial_conn
             self.serial_reader.start(
                 on_angle=self._on_angle_received,
@@ -851,6 +869,10 @@ class PumpControlNode(object):
                     raise RuntimeError('Controller session lost during recovery')
                 self._controller_fault = None
             self._release_confirmed_stop_latches()
+            if not self._automation_is_active() and any(
+                    token in str(self._last_automation_status_text or '').lower()
+                    for token in ('fail', 'error')):
+                self._last_automation_status_text = 'stopped'
             self._serial_recovery_error = None
             self._serial_recovering = False
             self._recovery_requires_spectro_stop = False

@@ -101,7 +101,7 @@ ROS 侧在正式步骤、独立回零和 Preflight 共用 `/automation/pid_wait_
 
 - `connect()` 成功只代表串口打开、身份握手和看门狗会话建立，对外发布 `serial_connected`；`ready` 表示 `I2CMAP` 和 `ADSCFG` 回显已核验；`ADS_OK:START` 绝不写入 `_last_valid_spectro_at`，只有收到 ACK 后拿到首个真实有效帧才算采集启动成功。
 - 新串口会话建立时先以 `PIDQUERY` 排空旧回复，再等待 `WATCHDOG_OK:ARM`，确认后独立发 keepalive，配置前留 0.5 秒稳定期。ARM 前的旧 watchdog 残余消息不会锁死新会话。
-- 首次开串口失败时节点保留 ROS 服务，后台每 5 秒重试；恢复时核验 `STOPALL` 和最多 3 次（间隔 0.2 秒）`ADSSTOP`。恢复只回到空闲状态，不重放旧任务，也不自动开启采集。故障与恢复通过 `USV_STAT=3` 上报 QGC，并在 `/usv/automation_status` 暴露 `serial_recovering` 和 `serial_recovery_error`。
+- 首次开串口失败时节点保留 ROS 服务，后台每 5 秒重试；恢复时核验 `STOPALL` 和最多 3 次（间隔 0.2 秒）`ADSSTOP`。恢复只回到空闲状态，不重放旧任务，也不自动开启采集。若串口保持打开但连续超过 `~serial_rx_silence_timeout`（默认 5.0 秒）无任何字节返回，读线程同样判定串口失联并触发重连与 `WATCHDOG:ARM` 恢复；此前锁存的 `cleanup_failed` 会在重新确认停机后回到空闲状态（仍保留 `prior_cleanup_failed` 与 `terminal_reason` 历史）。故障与恢复通过 `USV_STAT=3` 上报 QGC，并在 `/usv/automation_status` 暴露 `serial_recovering` 和 `serial_recovery_error`。
 - 一键启动顺序执行 `I2CMAP -> ADSCFG -> ADSSTART -> 首个有效帧`。瞬时 I2C 错误或 ACK 超时最多尝试 3 次（退避 0.15 / 0.30 秒），重试前用独立的 `ADS_STATUS:` 响应排空前次迟到 ACK，`ADSSTART` 失败先确认 `ADSSTOP`。参数错误、回显不匹配或控制器故障直接失败。
 - 命令 ACK 预算 2 秒；冷启动和暖启动首帧预算均至少 4 秒（从 `ADSSTART` ACK 计时，超时映射 `spectrometer_frame_timeout`）；新分光平均样本等待默认 10 秒。
 - 运行期有效性只由真实有效帧推进，帧龄超过 `measurement_timeout`（默认 2 秒）即判无效，不用旧值完成步骤；普通短断流在 `spectro_stale_stop_timeout`（默认 10 秒，上限 60 秒）内允许有界等待，超时以 `spectrometer_stale` 终止。`I2C_ERROR`、`NOT_CONFIGURED`、`SATURATED` 与测试帧属于明确设备错误，活动任务立即记为 `spectrometer_not_ready` 并停止清理，新有效帧不自动清除已锁存故障。
@@ -132,7 +132,7 @@ ROS 侧在正式步骤、独立回零和 Preflight 共用 `/automation/pid_wait_
 | `spectrometer_not_ready` | 真实测量或基线不合法，或活动任务收到明确设备错误/测试帧 | 任务失败，错误锁存 |
 | `watchdog_tripped` | 固件 `WATCHDOG_TRIPPED` / `WATCHDOG_ERR:` | 安全停止 |
 | `owner_lost` | `/usv/sampling_owner` 心跳超过 5s 未续约 | 安全停止 |
-| `serial_disconnected` | 串口读线程异常或 keepalive 写失败 | 安全停止 |
+| `serial_disconnected` | 串口读线程异常（含 RX 静默超时）或 keepalive 写失败 | 安全停止 |
 | `controller_fault` | 指令发送失败等控制器级故障 | 任务失败 |
 | `configuration_failed` | 无步骤或引擎无法启动 | 启动失败 |
 | `cleanup_failed` | 停止清理中停泵确认失败 | 高风险，需人工确认 |

@@ -266,5 +266,70 @@ class RecoveryStatusTests(unittest.TestCase):
         self.assertEqual(node._status_code, 0)
 
 
+class SerialSilenceAndCleanupRecoveryTests(unittest.TestCase):
+    setUp = field.FieldTransactionTests.setUp
+
+    def test_reader_triggers_error_on_rx_silence_and_survives_active_bytes(self):
+        class SilencePort:
+            def __init__(self):
+                self.is_open = True
+                self.chunks = []
+
+            @property
+            def in_waiting(self):
+                return len(self.chunks[0]) if self.chunks else 0
+
+            def read(self, size):
+                if not self.chunks:
+                    return b''
+                return self.chunks.pop(0)
+
+        port = SilencePort()
+        errors = []
+        done = threading.Event()
+
+        def on_err(exc):
+            errors.append(exc)
+            done.set()
+
+        reader = self.module.PumpSerialReader(port, rx_silence_timeout=0.05)
+        with patch.object(self.module.rospy, 'sleep', side_effect=lambda _: time.sleep(0.01)):
+            reader.start(on_error=on_err)
+            try:
+                # Active bytes keep the silence watchdog alive.
+                for _ in range(3):
+                    time.sleep(0.025)
+                    port.chunks.append(b'PING\n')
+                self.assertEqual(errors, [])
+                # Complete silence past timeout fires on_error once.
+                self.assertTrue(done.wait(1.0))
+                self.assertEqual(len(errors), 1)
+                self.assertIn('silence timeout', str(errors[0]))
+            finally:
+                reader.stop()
+
+    def test_cleanup_failed_resets_status_text_after_serial_recovery(self):
+        ports, _, _ = SerialStartupRecoveryTests.detector(self)
+        self.assertTrue(self.node.connect())
+        self.node._cleanup_failed = True
+        self.node._prior_cleanup_failed = True
+        self.node._controller_fault = 'cleanup_failed'
+        self.node._last_automation_status_text = 'cleanup_failed'
+        self.node._set_terminal_reason('controller_fault')
+
+        self.assertTrue(self.node._latch_serial_fault(ports[0]))
+        self.node._reconnect_after_reader_error(ports[0])
+
+        self.assertEqual(len(ports), 2)
+        self.assertIsNone(self.node._controller_fault)
+        self.assertFalse(self.node._cleanup_failed)
+        self.assertTrue(self.node._prior_cleanup_failed)
+        latest = json.loads(self.pubs['/usv/automation_status'].messages[-1].data)
+        self.assertEqual(latest['status'], 'stopped')
+        self.assertIsNone(latest['controller_fault'])
+        self.assertFalse(latest['cleanup_failed'])
+        self.assertTrue(latest['prior_cleanup_failed'])
+
+
 if __name__ == '__main__':
     unittest.main()

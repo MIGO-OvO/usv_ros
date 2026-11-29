@@ -391,12 +391,39 @@ class MAVLinkTriggerNode(object):
     def _set_waypoint_state(self, wp_seq, state):
         self.waypoint_states[int(wp_seq)] = state
 
+    @staticmethod
+    def _is_unmodified_default_waypoint_item(item):
+        """Return whether a waypoint rule still matches the legacy 1-loop template."""
+        if not isinstance(item, dict):
+            return False
+        try:
+            hold = float(item.get('hold_before_sampling_s', 3.0))
+        except (TypeError, ValueError):
+            return False
+        loops = item.get('loop_count')
+        retries = item.get('retry_count', 0)
+        return (bool(item.get('enabled', True)) is True
+                and not isinstance(loops, bool) and loops == 1
+                and not isinstance(retries, bool) and retries == 0
+                and hold == 3.0
+                and str(item.get('on_fail', 'LOITER')).strip().upper() == 'LOITER')
+
     def _load_config(self):
         """加载配置文件。"""
         try:
             if os.path.exists(CONFIG_FILE):
                 with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                    return json.load(f)
+                    config = json.load(f)
+                if isinstance(config, dict):
+                    global_loops = config.get('sampling_sequence', {}).get('loop_count', 1)
+                    wp_cfg = config.get('waypoint_sampling')
+                    if (isinstance(global_loops, int) and not isinstance(global_loops, bool)
+                            and global_loops >= 0 and global_loops != 1
+                            and isinstance(wp_cfg, dict) and wp_cfg
+                            and all(self._is_unmodified_default_waypoint_item(item) for item in wp_cfg.values())):
+                        for item in wp_cfg.values():
+                            item['loop_count'] = global_loops
+                return config
         except Exception as e:
             rospy.logwarn("Failed to load config: %s", str(e))
         return None
@@ -416,10 +443,15 @@ class MAVLinkTriggerNode(object):
         waypoint_config = dict(wp_cfg.get(seq_key, {}) or {})
 
         global_loops = config.get('sampling_sequence', {}).get('loop_count', 1)
+        raw_wp_loops = waypoint_config.get('loop_count')
         try:
-            loop_count = int(waypoint_config.get('loop_count', global_loops))
+            raw_value = global_loops if raw_wp_loops in (None, '') else raw_wp_loops
+            loop_count = int(raw_value if raw_value not in (None, '') else 1)
         except (TypeError, ValueError):
-            loop_count = int(global_loops if global_loops not in (None, '') else 1)
+            try:
+                loop_count = int(global_loops if global_loops not in (None, '') else 1)
+            except (TypeError, ValueError):
+                loop_count = 1
 
         try:
             retry_count = int(waypoint_config.get('retry_count', self.default_retry_count) or 0)
