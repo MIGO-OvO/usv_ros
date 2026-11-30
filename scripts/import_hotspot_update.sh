@@ -64,6 +64,9 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+if [[ "$BUNDLE_PATH" == "~/"* ]]; then
+    BUNDLE_PATH="$HOME/${BUNDLE_PATH:2}"
+fi
 BUNDLE_PATH="$(readlink -f "$BUNDLE_PATH" 2>/dev/null || echo "$BUNDLE_PATH")"
 if [[ ! -f "$BUNDLE_PATH" ]]; then
     log_import "ERROR: bundle not found: $BUNDLE_PATH"

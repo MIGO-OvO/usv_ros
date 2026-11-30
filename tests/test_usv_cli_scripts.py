@@ -294,8 +294,10 @@ class UsvCliScriptTests(unittest.TestCase):
             "git -C $RepoDir bundle verify",
             "ServerAliveInterval",
             "tmux new-session -d -s usv_deploy",
+            "${RAW_BUNDLE:2}",
         ):
             self.assertIn(token, ps_script)
+        self.assertNotIn("${RAW_BUNDLE#~/}", ps_script)
 
         create_bat = (SCRIPTS_DIR / "create_hotspot_update.bat").read_text(encoding="utf-8")
         self.assertIn("push_hotspot_update.ps1", create_bat)

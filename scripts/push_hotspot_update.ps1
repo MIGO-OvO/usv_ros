@@ -118,7 +118,7 @@ EXPECTED_HEAD="$4"
 
 case "$RAW_BUNDLE" in
     "~/"*)
-        BUNDLE_PATH="$HOME/${RAW_BUNDLE#~/}"
+        BUNDLE_PATH="$HOME/${RAW_BUNDLE:2}"
         ;;
     "~")
         BUNDLE_PATH="$HOME"
