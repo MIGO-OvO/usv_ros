@@ -210,7 +210,15 @@ if [[ "$REMOTE_HEAD" != "$EXPECTED_HEAD" ]]; then
 fi
 
 echo "[usv-hotspot-deploy] checking runtime status..."
-bash "$STATUS_SH"
+sleep 2
+STATUS_OUT="$(bash "$STATUS_SH")"
+printf '%s\n' "$STATUS_OUT"
+for svc in "roscore: RUNNING" "mavlink_router: RUNNING" "usv_system: RUNNING"; do
+    if ! printf '%s\n' "$STATUS_OUT" | grep -Fq "$svc"; then
+        echo "[usv-hotspot-deploy] ERROR: service not running after deploy: $svc" >&2
+        exit 1
+    fi
+done
 '@
 
 $RemoteScriptLf = $RemoteScript -replace "`r`n", "`n"

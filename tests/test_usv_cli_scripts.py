@@ -310,6 +310,10 @@ class UsvCliScriptTests(unittest.TestCase):
         gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertIn(".usv_updates/", gitignore)
 
+        common_env = self._read_script("common_env.sh")
+        bg_idx = common_env.index("start_background_process()")
+        self.assertIn("setsid nohup", common_env[bg_idx:])
+
 
 if __name__ == "__main__":
     unittest.main()
