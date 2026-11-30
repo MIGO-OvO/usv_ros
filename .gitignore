@@ -35,5 +35,8 @@ yarn-error.log
 .map_packs/
 *.work/
 
+# Local hotspot update bundles
+.usv_updates/
+
 # Exceptions (Allow static dist for deployment)
 !static/dist/

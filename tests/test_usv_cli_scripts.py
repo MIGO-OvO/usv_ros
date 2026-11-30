@@ -277,6 +277,37 @@ class UsvCliScriptTests(unittest.TestCase):
         self.assertLess(chmod_index, build_index)
         self.assertLess(build_index, start_index)
 
+    def test_hotspot_update_scripts_and_gitignore_contracts(self):
+        import_sh = self._read_script("import_hotspot_update.sh")
+        self.assertIn("--auto-stash", import_sh)
+        self.assertIn("-c core.fileMode=false status --porcelain --untracked-files=all", import_sh)
+        self.assertIn('git -C "$PKG_DIR" -c core.fileMode=false merge --ff-only "$REMOTE_REF"', import_sh)
+
+        verify_idx = import_sh.index('git -C "$PKG_DIR" bundle verify "$BUNDLE_PATH"')
+        stop_idx = import_sh.index('stop_usv_all.sh')
+        self.assertLess(verify_idx, stop_idx, "bundle verify must run before stopping running system")
+
+        ps_script = (SCRIPTS_DIR / "push_hotspot_update.ps1").read_text(encoding="utf-8")
+        for token in (
+            "[switch]$Deploy",
+            "[switch]$AllowDirtyLocal",
+            "git -C $RepoDir bundle verify",
+            "ServerAliveInterval",
+            "tmux new-session -d -s usv_deploy",
+        ):
+            self.assertIn(token, ps_script)
+
+        create_bat = (SCRIPTS_DIR / "create_hotspot_update.bat").read_text(encoding="utf-8")
+        self.assertIn("push_hotspot_update.ps1", create_bat)
+        self.assertIn("--deploy", create_bat)
+
+        deploy_bat = (SCRIPTS_DIR / "deploy_hotspot_update.bat").read_text(encoding="utf-8")
+        self.assertIn("create_hotspot_update.bat", deploy_bat)
+        self.assertIn("--deploy", deploy_bat)
+
+        gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn(".usv_updates/", gitignore)
+
 
 if __name__ == "__main__":
     unittest.main()

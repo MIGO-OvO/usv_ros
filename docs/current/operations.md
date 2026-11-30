@@ -22,7 +22,7 @@ bash src/usv_ros/scripts/install_usv_commands.sh install
 | `usvhotspot` | `usvctl hotspot on\|off\|status` | 启停或查看船载 Wi-Fi 热点 |
 | `usvaddr` | `usvctl addr` | 打印 SSH 和 Web 端口转发地址，不依赖 ROS 诊断 |
 | `usvupdate` | `usvctl update` | 自动 stash 本地未提交改动并执行 `git pull --ff-only` |
-| `usvimport` | `usvctl import [bundle]` | 导入 `create_hotspot_update.bat` 生成的离线 git bundle |
+| `usvimport` | `usvctl import [bundle]` | 导入 `create_hotspot_update.bat` 生成的离线 git bundle（支持 `--auto-stash --build --restart`） |
 | `usvbuild` | `usvctl build [args]` | 在 `~/usv_ws` 执行 `catkin_make`，透传参数 |
 | `usvdeploy` | `usvctl deploy [args]` | 依次执行 stop、update、chmod、build、start |
 | `usvlogs` | `usvctl logs ...` | 日志占用查询、排障打包、手动清理与 cron 定时清理 |
@@ -33,7 +33,9 @@ bash src/usv_ros/scripts/install_usv_commands.sh install
 
 `usvupdate` 和 `usvbuild` 在主系统运行时拒绝执行，防止运行期替换代码或编译。现场升级直接用 `usvdeploy`，或先执行 `usvoff`。
 
-`usvupdate` 和 `usvdeploy` 在工作区存在本地改动时，会自动执行 `git stash push --include-untracked`（附带 `usvctl auto-stash before update` 时间标记），再执行 `git pull --ff-only`。更新后保留备份、不自动弹出，确保构建使用干净的远端代码；Git 忽略的数据与日志不进入 stash，本地分支分叉会被 `--ff-only` 拒绝。手动查看或恢复备份：
+无线热点离线升级可直接在 Windows 端连上船载热点后运行 `scripts\deploy_hotspot_update.bat usv`（等价于 `create_hotspot_update.bat usv --deploy`）：脚本会检查本地是否有未提交改动、打包并校验 `git bundle`（输出至 `.usv_updates/`，已被 `.gitignore` 忽略）、通过 `scp` 传至 Jetson，并在远端分离的 `tmux` 会话 `usv_deploy` 中执行 `import_hotspot_update.sh --restart --build --auto-stash`，结束后校验远端 `HEAD` 与 `status_usv_all.sh`。`usvimport` 会先校验 bundle 完整性再停机，并忽略仅由 `chmod +x` 引起的文件权限位差异。
+
+`usvupdate` 和 `usvdeploy` 在工作区存在本地改动时，会自动执行 `git stash push --include-untracked`（附带 `usvctl auto-stash before update` 时间标记），再执行 `git pull --ff-only`（`usvimport --auto-stash` 共用同等 stash 备份与人工恢复约束）。更新后保留备份、不自动弹出，确保构建使用干净的远端代码；Git 忽略的数据与日志不进入 stash，本地分支分叉会被 `--ff-only` 拒绝。手动查看或恢复备份：
 
 ```bash
 git -C ~/usv_ws/src/usv_ros stash list
@@ -140,7 +142,7 @@ sudo USV_ENABLE_HOTSPOT=true INTERNET_IFACE=wlan0 INTERNET_BAND=2.4g \
 
 安装脚本默认只写入并启用服务，不会在安装阶段立刻启动整套链路，避免硬件未就绪时报错。需要立即启动可加 `USV_BOOT_START_NOW=true`；调试阶段可叠加 `USV_STRICT_SELF_CHECK=false`；需要立刻重连切换外网 Wi-Fi 到 2.4 GHz 时加 `INTERNET_WIFI_RECONNECT=true`。
 
-开机启动顺序：若 `USV_ENABLE_HOTSPOT=true` 先恢复热点，再以安装调用者身份启动 `start_usv_all.sh`，等待 ROS Master、router 和新启动的 Web HTTP 接口就绪后执行自检，并将结果写入 `~/usv_ws/.usv_run/logs/boot_check.log`。MAVROS 未连接时，ROS 和 Web 会继续运行等待链路恢复。
+开机启动顺序：若 `USV_ENABLE_HOTSPOT=true` 先恢复热点，再以安装调用者身份启动 `start_usv_all.sh`，等待 ROS Master、router 和新启动的 Web HTTP 接口就绪后执行自检，并将结果写入 `~/usv_ws/.usv_run/logs/boot_check.log`。MAVROS 未连接时，ROS 和 Web 会继续运行等待链路恢复。`usv_boot_start.sh` 默认设置 `USV_KEEP_HOTSPOT_ON_BOOT_ERROR=true`：即使 ROS 启动或自检失败，也会保留已拉起的船载热点以便无线 SSH 排查修复。
 
 不启用热点时，电脑侧通过 SSH 端口转发访问 Web 控制台（如果本机 5000 被占用可改为 `-L 5050:127.0.0.1:5000`）：
 

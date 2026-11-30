@@ -21,6 +21,7 @@ HOTSPOT_ALLOW_INTERNET_IFACE="${HOTSPOT_ALLOW_INTERNET_IFACE:-false}"
 WEB_PORT="${WEB_PORT:-5000}"
 USV_BOOT_WAIT_SECONDS="${USV_BOOT_WAIT_SECONDS:-90}"
 USV_STRICT_SELF_CHECK="${USV_STRICT_SELF_CHECK:-true}"
+USV_KEEP_HOTSPOT_ON_BOOT_ERROR="${USV_KEEP_HOTSPOT_ON_BOOT_ERROR:-true}"
 BOOT_CHECK_LOG_FILE="${BOOT_CHECK_LOG_FILE:-$LOG_DIR/boot_check.log}"
 STARTED_ROS="false"
 HOTSPOT_ATTEMPTED="false"
@@ -203,7 +204,11 @@ cleanup_on_error() {
         run_as_usv_user bash "$SCRIPT_DIR/stop_usv_all.sh" | tee -a "$BOOT_CHECK_LOG_FILE" || true
     fi
     if [[ "$HOTSPOT_ATTEMPTED" == "true" ]]; then
-        bash "$SCRIPT_DIR/stop_hotspot.sh" | tee -a "$BOOT_CHECK_LOG_FILE" || true
+        if [[ "$USV_KEEP_HOTSPOT_ON_BOOT_ERROR" == "true" ]]; then
+            log_boot "preserving hotspot after boot error for wireless recovery"
+        else
+            bash "$SCRIPT_DIR/stop_hotspot.sh" | tee -a "$BOOT_CHECK_LOG_FILE" || true
+        fi
     fi
     log_boot "ERROR: boot start failed, cleanup end"
     exit "$exit_code"

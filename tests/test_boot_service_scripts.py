@@ -286,6 +286,22 @@ exit 1
         self.assertIn("/etc/systemd/system/usv-boot.service", text)
         self.assertIn("systemctl daemon-reload", text)
 
+    def test_boot_start_preserves_hotspot_on_boot_error_by_default(self):
+        text = self._read_script("usv_boot_start.sh")
+
+        self.assertIn('USV_KEEP_HOTSPOT_ON_BOOT_ERROR="${USV_KEEP_HOTSPOT_ON_BOOT_ERROR:-true}"', text)
+        self.assertIn("preserving hotspot after boot error for wireless recovery", text)
+        cleanup_start = text.index("cleanup_on_error()")
+        cleanup_end = text.index("main()", cleanup_start)
+        cleanup_body = text[cleanup_start:cleanup_end]
+        self.assertIn('if [[ "$USV_KEEP_HOTSPOT_ON_BOOT_ERROR" == "true" ]]; then', cleanup_body)
+
+    def test_stop_hotspot_defaults_to_wlan1(self):
+        text = self._read_script("stop_hotspot.sh")
+
+        self.assertIn('INTERFACE="${HOTSPOT_IFACE:-wlan1}"', text)
+        self.assertNotIn('INTERFACE="${HOTSPOT_IFACE:-wlan0}"', text)
+
 
 if __name__ == "__main__":
     unittest.main()
