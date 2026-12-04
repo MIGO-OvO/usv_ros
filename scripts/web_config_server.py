@@ -38,7 +38,7 @@ import time
 import zipfile
 import uuid
 import secrets
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime
 
 try:
@@ -2274,6 +2274,8 @@ class WebConfigServer(object):
         self._gps_mavros = {}
         self._last_valid_gps_at = None
         self.live_track_points = []
+        self._gps_preroll_buffer = deque(maxlen=6000)
+        self._last_gps_valid_state = None
         self.route_waypoints = []
         self.route_snapshot_id = None
         self.route_source = "none"
@@ -2500,6 +2502,19 @@ class WebConfigServer(object):
             self._latest_mission_sample = None
             self._last_recorded_mission_sequence = None
         self.data_recording_source = source
+        mission_id = (self.data_manager.current_mission_data or {}).get("mission_id") if getattr(self, "data_manager", None) else None
+        if mission_id and hasattr(self, "sample_storage"):
+            cutoff = time.time() - 600.0
+            preroll_points = [
+                dict(pt, preroll=True)
+                for pt in list(self._ensure_gnss_preroll_buffer())
+                if finite(pt.get("received_at")) is not None and float(pt["received_at"]) >= cutoff
+            ]
+            if preroll_points:
+                try:
+                    self.sample_storage.append_track_points(mission_id, preroll_points)
+                except Exception as exc:
+                    rospy.logwarn("Failed to flush GNSS preroll points: %s", str(exc))
         if self.route_waypoints:
             self.data_manager.set_route_waypoints(self.route_waypoints)
         if self.current_position:
@@ -2508,6 +2523,12 @@ class WebConfigServer(object):
     def _stop_data_recording_if_active(self):
         self._close_sample_window_if_open()
         if self._data_recording_active():
+            mission_id = (self.data_manager.current_mission_data or {}).get("mission_id") if getattr(self, "data_manager", None) else None
+            if mission_id and hasattr(self, "sample_storage"):
+                try:
+                    self.sample_storage.sync_track_file(mission_id)
+                except Exception as exc:
+                    rospy.logwarn("Failed to sync GNSS track file: %s", str(exc))
             self.data_manager.stop_mission()
         self.data_recording_source = None
         with self._mission_sample_lock:
@@ -3507,6 +3528,7 @@ class WebConfigServer(object):
             self.live_track_points.append(position)
             if len(self.live_track_points) > MAX_LIVE_TRACK_POINTS:
                 self.live_track_points = self.live_track_points[-MAX_LIVE_TRACK_POINTS:]
+            self._record_gnss_track_point(position, valid=True)
             if self._data_recording_active():
                 self.data_manager.add_track_point(position)
             if self.socketio:
@@ -3516,11 +3538,77 @@ class WebConfigServer(object):
         if self.socketio:
             self.socketio.emit("lab_status", self._lab_status_snapshot())
 
+    def _ensure_gnss_preroll_buffer(self):
+        buf = getattr(self, "_gps_preroll_buffer", None)
+        if buf is None:
+            buf = deque(maxlen=6000)
+            self._gps_preroll_buffer = buf
+        return buf
+
+    def _record_gnss_track_point(self, position, valid=True, source_timestamp_ms=None):
+        pos = dict(position or {})
+        received_at = finite(pos.get("received_at"))
+        if received_at is None:
+            received_at = time.time()
+        received_at_ms = finite(pos.get("received_at_ms"))
+        if received_at_ms is None:
+            received_at_ms = round(float(received_at) * 1000.0, 3)
+        wgs84 = pos.get("wgs84") if isinstance(pos.get("wgs84"), dict) else {}
+        gcj02 = pos.get("gcj02") if isinstance(pos.get("gcj02"), dict) else {}
+        lat = finite(pos.get("wgs84_lat", pos.get("lat", wgs84.get("lat"))))
+        lng = finite(pos.get("wgs84_lng", pos.get("lng", pos.get("lon", wgs84.get("lng")))))
+        gcj_lat = finite(pos.get("gcj02_lat", gcj02.get("lat")))
+        gcj_lng = finite(pos.get("gcj02_lng", gcj02.get("lng")))
+        if valid and (lat is None or lng is None or not (-90 <= lat <= 90 and -180 <= lng <= 180)):
+            return None
+        source = str(pos.get("position_source") or ("gps_lost" if not valid else "real"))
+        point = {
+            "received_at": float(received_at),
+            "received_at_ms": float(received_at_ms),
+            "source_timestamp_ms": finite(
+                source_timestamp_ms if source_timestamp_ms is not None else pos.get("source_timestamp_ms")
+            ),
+            "wgs84_lat": float(lat) if valid else None,
+            "wgs84_lng": float(lng) if valid else None,
+            "gcj02_lat": float(gcj_lat) if valid and gcj_lat is not None else None,
+            "gcj02_lng": float(gcj_lng) if valid and gcj_lng is not None else None,
+            "alt": finite(pos.get("alt")),
+            "speed_mps": finite(pos.get("speed_mps")),
+            "navsat_status": pos.get("navsat_status"),
+            "gps_fix_type": pos.get("gps_fix_type"),
+            "hdop": finite(pos.get("hdop")),
+            "position_source": source,
+            "simulated": bool(pos.get("simulated", source == "lab_sim")),
+            "valid": bool(valid),
+            "preroll": False,
+        }
+        self._ensure_gnss_preroll_buffer().append(point)
+        if getattr(self, "_data_recording_active", None) and self._data_recording_active():
+            mission_id = (
+                (self.data_manager.current_mission_data or {}).get("mission_id")
+                if getattr(self, "data_manager", None) else None
+            )
+            if mission_id and hasattr(self, "sample_storage"):
+                try:
+                    self.sample_storage.append_track_point(mission_id, point)
+                except Exception as exc:
+                    rospy.logwarn("Failed to append GNSS track point: %s", str(exc))
+        return point
+
     def _gps_diagnostics_cb(self, msg):
         try:
             evidence = json.loads(msg.data)
             if isinstance(evidence, dict) and isinstance(evidence.get('records'), dict):
                 self._gps_evidence = evidence
+                diag = self._gps_diagnostics_snapshot()
+                is_valid = bool(diag.get('map_position_valid'))
+                prev_valid = getattr(self, '_last_gps_valid_state', None)
+                if prev_valid is True and not is_valid:
+                    self._record_gnss_track_point(
+                        {'received_at': time.time(), 'position_source': 'gps_lost', 'simulated': False},
+                        valid=False,
+                    )
+                self._last_gps_valid_state = is_valid
         except (TypeError, ValueError):
             pass
 
@@ -3585,6 +3673,13 @@ class WebConfigServer(object):
         self.live_track_points.append(position)
         if len(self.live_track_points) > MAX_LIVE_TRACK_POINTS:
             self.live_track_points = self.live_track_points[-MAX_LIVE_TRACK_POINTS:]
+        latest_real = self._latest_real_gps if isinstance(self._latest_real_gps, dict) else {}
+        self._last_gps_valid_state = True
+        self._record_gnss_track_point(
+            position,
+            valid=True,
+            source_timestamp_ms=latest_real.get("source_timestamp_ms"),
+        )
         if self._data_recording_active():
             self.data_manager.add_track_point(position)
         if self.socketio:
@@ -3936,6 +4031,7 @@ class WebConfigServer(object):
             "frame_index", "received_at", "received_at_ms", "source_timestamp_ms",
             "timestamp_ms", "seq", "tca_channel", "voltage", "absorbance",
             "raw_code", "valid", "status", "i2c_error", "not_configured", "saturated",
+            "loop_index",
         ]
         sample_columns = [
             "mission_id", "sample_name", "sample_started_at", "wgs84_lat", "wgs84_lng",
@@ -3963,7 +4059,84 @@ class WebConfigServer(object):
             frame.get("i2c_error"),
             frame.get("not_configured"),
             frame.get("saturated"),
+            frame.get("loop_index"),
         ]
+
+    @staticmethod
+    def _track_csv_columns():
+        return [
+            "track_index", "received_at", "received_at_ms", "source_timestamp_ms",
+            "wgs84_lat", "wgs84_lng", "gcj02_lat", "gcj02_lng", "alt", "speed_mps",
+            "navsat_status", "gps_fix_type", "hdop", "position_source", "simulated",
+            "valid", "preroll",
+        ]
+
+    def _iter_mission_track_csv_chunks(self, data):
+        mission_id = safe_id((data or {}).get("mission_id"), "mission")
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow(self._track_csv_columns())
+        yield output.getvalue()
+        points = list(self.sample_storage.iter_track_points(mission_id)) if hasattr(self, "sample_storage") else []
+        if not points:
+            for item in (data or {}).get("track") or []:
+                if not isinstance(item, dict):
+                    continue
+                wgs84 = item.get("wgs84") if isinstance(item.get("wgs84"), dict) else {}
+                gcj02 = item.get("gcj02") if isinstance(item.get("gcj02"), dict) else {}
+                received_at = finite(item.get("received_at"))
+                if received_at is None:
+                    ts = item.get("timestamp")
+                    if isinstance(ts, str):
+                        try:
+                            received_at = datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+                        except ValueError:
+                            received_at = None
+                points.append({
+                    "received_at": received_at,
+                    "received_at_ms": round(received_at * 1000.0, 3) if received_at is not None else finite(item.get("received_at_ms")),
+                    "source_timestamp_ms": finite(item.get("source_timestamp_ms")),
+                    "wgs84_lat": finite(item.get("wgs84_lat", item.get("lat", wgs84.get("lat")))),
+                    "wgs84_lng": finite(item.get("wgs84_lng", item.get("lng", wgs84.get("lng")))),
+                    "gcj02_lat": finite(item.get("gcj02_lat", gcj02.get("lat"))),
+                    "gcj02_lng": finite(item.get("gcj02_lng", gcj02.get("lng"))),
+                    "alt": finite(item.get("alt")),
+                    "speed_mps": finite(item.get("speed_mps")),
+                    "navsat_status": item.get("navsat_status"),
+                    "gps_fix_type": item.get("gps_fix_type"),
+                    "hdop": finite(item.get("hdop")),
+                    "position_source": item.get("position_source") or "real",
+                    "simulated": bool(item.get("simulated", item.get("position_source") == "lab_sim")),
+                    "valid": bool(item.get("valid", True)),
+                    "preroll": bool(item.get("preroll", False)),
+                })
+        for index, point in enumerate(points):
+            output.seek(0)
+            output.truncate(0)
+            received_at = finite(point.get("received_at"))
+            received_at_ms = finite(point.get("received_at_ms"))
+            if received_at_ms is None and received_at is not None:
+                received_at_ms = round(float(received_at) * 1000.0, 3)
+            writer.writerow([
+                index,
+                received_at,
+                received_at_ms,
+                point.get("source_timestamp_ms"),
+                point.get("wgs84_lat"),
+                point.get("wgs84_lng"),
+                point.get("gcj02_lat"),
+                point.get("gcj02_lng"),
+                point.get("alt"),
+                point.get("speed_mps"),
+                point.get("navsat_status"),
+                point.get("gps_fix_type"),
+                point.get("hdop"),
+                point.get("position_source"),
+                point.get("simulated"),
+                point.get("valid", True),
+                point.get("preroll", False),
+            ])
+            yield output.getvalue()
 
     @staticmethod
     def _raw_csv_sample_values(mission_id, window):
@@ -3990,7 +4163,18 @@ class WebConfigServer(object):
             if sample_id != str(window.get("sample_id")):
                 continue
             sample_values = self._raw_csv_sample_values(mission_id, window)
-            for index, frame in enumerate(self.sample_storage.iter_raw_frames(mission_id, sample_id)):
+            last_received_ms = None
+            for index, raw_frame in enumerate(self.sample_storage.iter_raw_frames(mission_id, sample_id)):
+                frame = dict(raw_frame)
+                received_at = finite(frame.get("received_at"))
+                received_at_ms = finite(frame.get("received_at_ms"))
+                if received_at_ms is None and received_at is not None:
+                    received_at_ms = round(float(received_at) * 1000.0, 3)
+                if received_at_ms is not None:
+                    if last_received_ms is not None and received_at_ms < last_received_ms:
+                        received_at_ms = last_received_ms
+                    last_received_ms = received_at_ms
+                    frame["received_at_ms"] = received_at_ms
                 output.seek(0)
                 output.truncate(0)
                 row = self._raw_csv_row(frame, index)
@@ -4031,6 +4215,12 @@ class WebConfigServer(object):
                 with archive.open(root + "/raw.csv", "w") as csv_file:
                     for chunk in self._iter_mission_raw_csv_chunks(data):
                         csv_file.write(chunk.encode("utf-8"))
+                with archive.open(root + "/track.csv", "w") as csv_file:
+                    for chunk in self._iter_mission_track_csv_chunks(data):
+                        csv_file.write(chunk.encode("utf-8"))
+                track_path = self.sample_storage.track_abspath(mission_id) if hasattr(self, "sample_storage") else None
+                if track_path and os.path.isfile(track_path):
+                    archive.write(track_path, root + "/raw/gnss_track.jsonl")
                 for window in self.sample_storage.list_windows(data):
                     sample_id = safe_id(window.get("sample_id"), "sample")
                     stem = window.get('file_stem') or sample_id
@@ -5889,6 +6079,19 @@ class WebConfigServer(object):
             filename = (data['file_stem'] + '.csv') if data.get('file_stem') else "mission_%s_raw.csv" % safe_id(mission_id, "mission")
             return Response(
                 self._iter_mission_raw_csv_chunks(data),
+                mimetype="text/csv",
+                headers={"Content-Disposition": attachment_header(filename)},
+            )
+
+        @self.app.route('/api/data/mission/<mission_id>/track.csv', methods=['GET'])
+        def export_mission_track_csv(mission_id):
+            """下载全任务无截断高频 GNSS 轨迹（含任务前预缓存点）。"""
+            data = self.data_manager.get_mission(mission_id)
+            if not data:
+                return jsonify({"success": False, "error": "任务不存在"}), 404
+            filename = (data['file_stem'] + '_track.csv') if data.get('file_stem') else "mission_%s_track.csv" % safe_id(mission_id, "mission")
+            return Response(
+                self._iter_mission_track_csv_chunks(data),
                 mimetype="text/csv",
                 headers={"Content-Disposition": attachment_header(filename)},
             )

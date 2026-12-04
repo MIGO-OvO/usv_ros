@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -20,6 +21,7 @@ class SampleRecordingStorage(object):
         self._fsync_interval_s = max(0.0, float(fsync_interval_s))
         self._last_fsync_at = {}
         self._raw_file_handles = {}
+        self._last_raw_received_ms = {}
         self._write_lock = threading.RLock()
 
     def close(self) -> None:
@@ -122,9 +124,27 @@ class SampleRecordingStorage(object):
         if not raw_file:
             raise ValueError("sample window has no raw_file")
         path = self._raw_abspath(str(raw_file))
+        frame_data = dict(frame)
         with self._write_lock:
+            raw_ms = frame_data.get("received_at_ms")
+            if raw_ms is None and frame_data.get("received_at") is not None:
+                try:
+                    raw_ms = float(round(float(frame_data["received_at"]) * 1000.0))
+                except (TypeError, ValueError):
+                    raw_ms = None
+            if raw_ms is not None:
+                try:
+                    raw_ms = float(raw_ms)
+                    if math.isfinite(raw_ms):
+                        prev_ms = self._last_raw_received_ms.get(sample_id)
+                        if prev_ms is not None and raw_ms < prev_ms:
+                            raw_ms = prev_ms
+                        self._last_raw_received_ms[sample_id] = raw_ms
+                        frame_data["received_at_ms"] = int(round(raw_ms))
+                except (TypeError, ValueError):
+                    pass
             file_obj = self._open_raw_file(path)
-            file_obj.write(json.dumps(dict(frame), ensure_ascii=False, separators=(",", ":")) + "\n")
+            file_obj.write(json.dumps(frame_data, ensure_ascii=False, separators=(",", ":")) + "\n")
             # 让进行中的窗口也能被读取；持久化屏障仍按间隔执行，避免每帧 fsync。
             file_obj.flush()
             now = time.monotonic()
@@ -133,7 +153,7 @@ class SampleRecordingStorage(object):
                 os.fsync(file_obj.fileno())
                 self._last_fsync_at[path] = now
             builder = self._builders.setdefault(sample_id, SpectrometerSummaryBuilder())
-            builder.add_frame(frame)
+            builder.add_frame(frame_data)
             measurement = window.get('spectrometer', {}).get('measurement')
             window["spectrometer"] = builder.to_dict(str(raw_file), self._duration_s(window))
             if measurement is not None:
@@ -226,6 +246,45 @@ class SampleRecordingStorage(object):
                 break
             frames.append(frame)
         return frames
+
+    def _track_relpath(self, mission_id: object) -> str:
+        mission = safe_id(mission_id, "mission")
+        if mission != str(mission_id):
+            raise ValueError("unsafe mission_id")
+        return os.path.join("raw", mission, "gnss_track.jsonl").replace(os.sep, "/")
+
+    def track_abspath(self, mission_id: object) -> str:
+        return self._raw_abspath(self._track_relpath(mission_id))
+
+    def append_track_points(self, mission_id: object, points: list[Mapping[str, object]]) -> None:
+        if not points:
+            return
+        path = self.track_abspath(mission_id)
+        with self._write_lock:
+            file_obj = self._open_raw_file(path)
+            for point in points:
+                file_obj.write(json.dumps(dict(point), ensure_ascii=False, separators=(",", ":")) + "\n")
+            file_obj.flush()
+            now = time.monotonic()
+            last_fsync_at = self._last_fsync_at.get(path)
+            if last_fsync_at is None or now - last_fsync_at >= self._fsync_interval_s:
+                os.fsync(file_obj.fileno())
+                self._last_fsync_at[path] = now
+
+    def append_track_point(self, mission_id: object, point: Mapping[str, object]) -> None:
+        self.append_track_points(mission_id, [point])
+
+    def sync_track_file(self, mission_id: object) -> None:
+        self._force_sync_raw_file(self._track_relpath(mission_id))
+
+    def iter_track_points(self, mission_id: object):
+        path = self.track_abspath(mission_id)
+        if not os.path.exists(path):
+            return
+        with open(path, "r", encoding="utf-8") as file_obj:
+            for line in file_obj:
+                if line.strip():
+                    yield json.loads(line)
 
     def iter_raw_frames(self, mission_id: object, sample_id: object):
         path = self._raw_read_path(mission_id, sample_id)

@@ -999,6 +999,19 @@ class USVMavlinkRouterBridge(object):
                     self._fcu_probe = None
                 continue
 
+            if msg_type == "STATUSTEXT":
+                try:
+                    if msg.get_srcSystem() == self._sys_id and msg.get_srcComponent() == 1:
+                        raw_text = getattr(msg, "text", "")
+                        if isinstance(raw_text, bytes):
+                            raw_text = raw_text.decode("utf-8", errors="ignore")
+                        text = str(raw_text or "").rstrip("\x00").strip()
+                        if "mission complete" in " ".join(text.lower().split()):
+                            self._publish_fcu_command("mission_complete", {"text": text}, "fcu_mission_complete")
+                except Exception:
+                    pass
+                continue
+
             # RADIO_STATUS: 电台链路质量数据
             if msg_type == "RADIO_STATUS":
                 try:

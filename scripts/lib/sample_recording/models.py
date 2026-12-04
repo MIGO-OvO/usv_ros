@@ -195,7 +195,7 @@ def normalize_raw_frame(
     received_at_value = _finite_float(payload.get("received_at"))
     frame = {
         "received_at": received_at if received_at is not None else (received_at_value if received_at_value is not None else time.time()),
-        "received_at_ms": _finite_float(payload.get("received_at_ms")),
+        "received_at_ms": _finite_float(payload.get("received_at_ms")) if _finite_float(payload.get("received_at_ms")) is not None else (round(float(received_at if received_at is not None else (received_at_value if received_at_value is not None else time.time())) * 1000.0, 3)),
         "source_timestamp_ms": _finite_float(payload.get("source_timestamp_ms", payload.get("timestamp_ms"))),
         "seq": int(payload["seq"]) if _finite_float(payload.get("seq")) is not None else None,
         "timestamp_ms": _finite_float(payload.get("timestamp_ms")),
@@ -211,5 +211,6 @@ def normalize_raw_frame(
         "baseline_set": bool(payload.get("baseline_set", latest_voltage.get("baseline_set", False))),
         "reference_voltage": _finite_float(payload.get("reference_voltage", latest_voltage.get("reference_voltage"))),
         "baseline_voltage": _finite_float(payload.get("baseline_voltage", latest_voltage.get("baseline_voltage"))),
+        "loop_index": int(payload["loop_index"]) if _finite_float(payload.get("loop_index")) is not None else None,
     }
     return frame
