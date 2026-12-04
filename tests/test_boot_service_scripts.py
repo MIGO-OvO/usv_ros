@@ -302,6 +302,13 @@ exit 1
         self.assertIn('INTERFACE="${HOTSPOT_IFACE:-wlan1}"', text)
         self.assertNotIn('INTERFACE="${HOTSPOT_IFACE:-wlan0}"', text)
 
+    def test_testing_doc_reflects_hotspot_retention_default(self):
+        testing_doc = (REPO_ROOT / "TESTING.md").read_text(encoding="utf-8")
+
+        self.assertNotIn("自检失败后热点也没了", testing_doc)
+        self.assertIn("USV_KEEP_HOTSPOT_ON_BOOT_ERROR=true", testing_doc)
+        self.assertIn("USV_KEEP_HOTSPOT_ON_BOOT_ERROR=false", testing_doc)
+
 
 if __name__ == "__main__":
     unittest.main()
