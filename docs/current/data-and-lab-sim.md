@@ -17,7 +17,8 @@
 | `~/usv_ws/config/sampling_config.json` | Web 采样与硬件配置 |
 | `~/usv_ws/config/calibration.json` | 相对零点校准文件 |
 | `~/usv_ws/data/missions/mission_*.json` | 任务数据与 `sample_windows[]` 摘要 |
-| `~/usv_ws/data/missions/raw/<mission_id>/<sample_id>.jsonl` | 采样窗口原始分光帧（每行一帧） |
+| `~/usv_ws/data/missions/raw/<mission_id>/<sample_id>.jsonl` | 采样窗口原始分光帧（每行一帧，含 `loop_index`） |
+| `~/usv_ws/data/missions/raw/<mission_id>/gnss_track.jsonl` | 无截断全量 GNSS 轨迹与 GPS 丢失事件流（含 10 分钟预缓存 `preroll`） |
 
 任务存储目录可通过 roslaunch 参数 `data_dir:=/abs/path` 或环境变量 `USV_MISSION_DATA_DIR` 覆盖。
 
@@ -35,11 +36,12 @@ Web 服务统一归档网页、QGC 点采样和航点采样数据（采样期间
 
 ### 高频原始帧与常用导出命令
 
-高频原始分光帧独立于前端摘要落盘，配置与运行上行频率均强制不低于 20 Hz。全任务与单窗口原始分光 CSV（含 ZIP 内的原始 CSV）均附带 `sample_id`、`mission_id`、`sample_name`、`sample_started_at`、`wgs84_lat`、`wgs84_lng`、`position_source`、`simulated` 和 `sample_outcome` 字段，缺失定位时经纬度留空。
+高频原始分光帧独立于前端摘要落盘，配置与运行上行频率均强制不低于 20 Hz。全任务与单窗口原始分光 CSV（含 ZIP 内的原始 CSV）均附带 `sample_id`、`mission_id`、`sample_name`、`sample_started_at`、`loop_index`、`received_at_ms`（跨帧单调夹紧）、`wgs84_lat`、`wgs84_lng`、`position_source`、`simulated` 和 `sample_outcome` 字段，缺失定位时经纬度留空。连续走航任务额外导出 `track.csv`（对应 `raw/<mission_id>/gnss_track.jsonl`），保留任务开始前最多 10 分钟预缓存轨迹点（`preroll=true`）与 `gps_lost` 标记，供桌面谱图分析软件做流体延迟插值定位。
 
 ```bash
 curl http://127.0.0.1:5000/api/data/missions
 curl http://127.0.0.1:5000/api/data/mission/<mission_id>/archive > mission.zip
+curl http://127.0.0.1:5000/api/data/mission/<mission_id>/track.csv > mission_track.csv
 curl http://127.0.0.1:5000/api/data/mission/<mission_id>/csv > mission.csv
 curl http://127.0.0.1:5000/api/data/mission/<mission_id>/samples
 curl http://127.0.0.1:5000/api/data/mission/<mission_id>/sample/<sample_id>/raw

@@ -32,6 +32,23 @@ def _finite_float(value: object) -> Optional[float]:
     return number if math.isfinite(number) else None
 
 
+def coerce_received_at_ms(
+    received_at_ms: object,
+    received_at: object = None,
+    min_ms: Optional[float] = None,
+) -> Optional[float]:
+    ms = _finite_float(received_at_ms)
+    if ms is None:
+        sec = _finite_float(received_at)
+        if sec is not None:
+            ms = round(float(sec) * 1000.0, 3)
+    if ms is None:
+        return None
+    if min_ms is not None and ms < min_ms:
+        ms = min_ms
+    return float(ms)
+
+
 def _trim(value: object, limit: int) -> Optional[str]:
     if value is None:
         return None
@@ -193,9 +210,10 @@ def normalize_raw_frame(
 ) -> dict[str, object]:
     latest_voltage = latest_voltage or {}
     received_at_value = _finite_float(payload.get("received_at"))
+    resolved_received_at = received_at if received_at is not None else (received_at_value if received_at_value is not None else time.time())
     frame = {
-        "received_at": received_at if received_at is not None else (received_at_value if received_at_value is not None else time.time()),
-        "received_at_ms": _finite_float(payload.get("received_at_ms")),
+        "received_at": resolved_received_at,
+        "received_at_ms": coerce_received_at_ms(payload.get("received_at_ms"), resolved_received_at),
         "source_timestamp_ms": _finite_float(payload.get("source_timestamp_ms", payload.get("timestamp_ms"))),
         "seq": int(payload["seq"]) if _finite_float(payload.get("seq")) is not None else None,
         "timestamp_ms": _finite_float(payload.get("timestamp_ms")),
@@ -211,5 +229,6 @@ def normalize_raw_frame(
         "baseline_set": bool(payload.get("baseline_set", latest_voltage.get("baseline_set", False))),
         "reference_voltage": _finite_float(payload.get("reference_voltage", latest_voltage.get("reference_voltage"))),
         "baseline_voltage": _finite_float(payload.get("baseline_voltage", latest_voltage.get("baseline_voltage"))),
+        "loop_index": int(payload["loop_index"]) if _finite_float(payload.get("loop_index")) is not None else None,
     }
     return frame
