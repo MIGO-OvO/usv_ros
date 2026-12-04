@@ -1,72 +1,71 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 
-REM Create and send a usv_ros git bundle to Jetson over the USV hotspot.
+REM Create, verify, and send a usv_ros git bundle to Jetson over the USV hotspot.
 REM Usage:
-REM   create_hotspot_update.bat [jetson_target] [remote_bundle]
+REM   create_hotspot_update.bat [jetson_target] [remote_bundle] [options]
+REM Options:
+REM   --deploy             Also import, build, and restart USV on Jetson via detached tmux
+REM   --no-build           With --deploy, skip catkin_make
+REM   --allow-dirty-local  Allow bundling HEAD even if local repo has uncommitted edits
+REM   --no-auto-stash      With --deploy, refuse dirty repo on Jetson instead of auto-stashing
+REM   -h, --help           Show this help
 REM Defaults:
 REM   jetson_target  = jetson@10.42.0.1
 REM   remote_bundle  = ~/usv_ros_update.bundle
 
 set "SCRIPT_DIR=%~dp0"
-for %%I in ("%SCRIPT_DIR%..") do set "REPO_DIR=%%~fI"
-set "TARGET=%~1"
-if "%TARGET%"=="" set "TARGET=jetson@10.42.0.1"
-set "REMOTE_BUNDLE=%~2"
-if "%REMOTE_BUNDLE%"=="" set "REMOTE_BUNDLE=~/usv_ros_update.bundle"
+set "TARGET="
+set "REMOTE_BUNDLE="
+set "PS_ARGS="
 
-for /f %%T in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set "STAMP=%%T"
-set "OUT_DIR=%REPO_DIR%\.usv_updates"
-set "BUNDLE=%OUT_DIR%\usv_ros_update_%STAMP%.bundle"
-
-echo [usv-hotspot-update] repo=%REPO_DIR%
-echo [usv-hotspot-update] target=%TARGET%
-echo [usv-hotspot-update] remote=%REMOTE_BUNDLE%
-
-where git >nul 2>nul
-if errorlevel 1 (
-    echo [usv-hotspot-update] ERROR: git not found in PATH
-    exit /b 1
+:parse_args
+if "%~1"=="" goto run_ps
+if /i "%~1"=="-h" goto show_help
+if /i "%~1"=="--help" goto show_help
+if "%~1"=="/?" goto show_help
+if /i "%~1"=="--deploy" (
+    set "PS_ARGS=!PS_ARGS! -Deploy"
+    shift
+    goto parse_args
 )
-where scp >nul 2>nul
-if errorlevel 1 (
-    echo [usv-hotspot-update] ERROR: scp not found in PATH
-    echo Install OpenSSH Client or copy the bundle manually from %OUT_DIR%.
-    exit /b 1
+if /i "%~1"=="--no-build" (
+    set "PS_ARGS=!PS_ARGS! -NoBuild"
+    shift
+    goto parse_args
 )
-
-cd /d "%REPO_DIR%" || exit /b 1
-for /f "delims=" %%H in ('git rev-parse --short HEAD') do set "HEAD_SHORT=%%H"
-for /f "delims=" %%B in ('git branch --show-current') do set "BRANCH=%%B"
-if "%BRANCH%"=="" set "BRANCH=detached"
-
-echo [usv-hotspot-update] branch=%BRANCH% head=%HEAD_SHORT%
-mkdir "%OUT_DIR%" >nul 2>nul
-
-echo [usv-hotspot-update] creating bundle...
-git bundle create "%BUNDLE%" HEAD
-if errorlevel 1 exit /b 1
-
-echo [usv-hotspot-update] verifying bundle...
-git bundle verify "%BUNDLE%"
-if errorlevel 1 exit /b 1
-
-echo [usv-hotspot-update] sending bundle over hotspot...
-scp "%BUNDLE%" "%TARGET%:%REMOTE_BUNDLE%"
-if errorlevel 1 (
-    echo [usv-hotspot-update] ERROR: scp failed
-    echo Bundle kept at: %BUNDLE%
-    echo You can copy it manually, then run on Jetson:
-    echo   usvimport %REMOTE_BUNDLE%
-    exit /b 1
+if /i "%~1"=="--allow-dirty-local" (
+    set "PS_ARGS=!PS_ARGS! -AllowDirtyLocal"
+    shift
+    goto parse_args
 )
+if /i "%~1"=="--no-auto-stash" (
+    set "PS_ARGS=!PS_ARGS! -NoAutoStash"
+    shift
+    goto parse_args
+)
+if not defined TARGET (
+    set "TARGET=%~1"
+) else if not defined REMOTE_BUNDLE (
+    set "REMOTE_BUNDLE=%~1"
+) else (
+    echo [usv-hotspot-update] ERROR: unexpected argument: %~1
+    exit /b 2
+)
+shift
+goto parse_args
 
+:run_ps
+if not defined TARGET set "TARGET=jetson@10.42.0.1"
+if not defined REMOTE_BUNDLE set "REMOTE_BUNDLE=~/usv_ros_update.bundle"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%push_hotspot_update.ps1" -Target "%TARGET%" -RemoteBundle "%REMOTE_BUNDLE%"%PS_ARGS%
+exit /b %ERRORLEVEL%
+
+:show_help
+echo Usage: create_hotspot_update.bat [jetson_target] [remote_bundle] [--deploy] [--no-build] [--allow-dirty-local] [--no-auto-stash]
 echo.
-echo [usv-hotspot-update] done
-echo Local bundle : %BUNDLE%
-echo Jetson import:
-echo   usvoff
-echo   usvimport %REMOTE_BUNDLE%
-echo   usvbuild
-echo   usvon
+echo Examples:
+echo   create_hotspot_update.bat
+echo   create_hotspot_update.bat usv --deploy
+echo   deploy_hotspot_update.bat usv
 exit /b 0

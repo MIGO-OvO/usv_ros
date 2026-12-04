@@ -182,7 +182,7 @@ sudo ./src/usv_ros/scripts/uninstall_boot_service.sh
 | Web 端口未监听 | `tail -f .usv_run/logs/usv_system.log` | Flask 依赖缺失、5000 端口被占、节点启动失败 |
 | `ros_nodes` 非 `ALL_OK` | `rosnode list` + `usv_system.log` | Python 依赖、launch 参数、节点初始化失败 |
 | `mavros_link: DISCONNECTED` | `mavlink_router.log` + `/mavros/state` | 飞控未上电、TELEM2 接线/参数错误、router 未连串口 |
-| 自检失败后热点也没了 | `boot_check.log` | 启动失败触发清理逻辑，需修复原因后 `systemctl restart` |
+| 自检失败或热点失联 | `boot_check.log` + `nmcli dev status` | `usv_boot_start.sh` 默认设置 `USV_KEEP_HOTSPOT_ON_BOOT_ERROR=true`，启动或自检失败时保留已拉起的船载热点以便无线 SSH 排查；仅当显式设置 `USV_KEEP_HOTSPOT_ON_BOOT_ERROR=false` 或热点本身拉起失败时才会关闭/无热点，修复后 `systemctl restart` |
 
 <a id="script-cheatsheet"></a>
 

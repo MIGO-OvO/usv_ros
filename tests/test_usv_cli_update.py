@@ -295,6 +295,85 @@ deploy_system test_arg:=value
         self.assertEqual((self.root / "deploy.events").read_text(), "stop\nchmod\nbuild\nstart test_arg:=value\n")
         self.assertEqual(self._git(self.repo, "show", "refs/stash:scripts/mavlink_trigger_node.py"), "local trigger")
 
+    def _prepare_hotspot_import(self):
+        self._write(
+            self.upstream,
+            "scripts/import_hotspot_update.sh",
+            (SCRIPTS_DIR / "import_hotspot_update.sh").read_text(encoding="utf-8"),
+        )
+        self._commit(self.upstream, "add hotspot import script")
+        self._git(self.upstream, "push", "origin", "main")
+        self._git(self.repo, "pull", "--ff-only")
+        self._push_update()
+        bundle = self.root / "update.bundle"
+        self._git(self.upstream, "bundle", "create", str(bundle), "HEAD")
+        return bundle
+
+    def test_hotspot_import_ignores_mode_only_changes(self):
+        bundle = self._prepare_hotspot_import()
+        self._git(self.repo, "config", "core.fileMode", "true")
+        (self.repo / "scripts/mavlink_trigger_node.py").chmod(0o755)
+
+        result = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bundle)],
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self._git(self.repo, "rev-parse", "HEAD"), self._git(self.upstream, "rev-parse", "HEAD"))
+        self.assertEqual((self.repo / "scripts/mavlink_trigger_node.py").read_text(), "latest remote code\n")
+
+    def test_hotspot_import_refuses_dirty_repo_without_auto_stash(self):
+        bundle = self._prepare_hotspot_import()
+        original_head = self._git(self.repo, "rev-parse", "HEAD")
+        self._write(self.repo, "scripts/mavlink_trigger_node.py", "local dirty trigger\n")
+        self._write(self.repo, "local_notes.txt", "untracked\n")
+
+        result = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bundle)],
+            check=False,
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("--auto-stash", result.stdout)
+        self.assertEqual(self._git(self.repo, "rev-parse", "HEAD"), original_head)
+        self.assertEqual(self._git(self.repo, "stash", "list"), "")
+
+    def test_hotspot_import_auto_stash_backs_up_changes_and_updates(self):
+        bundle = self._prepare_hotspot_import()
+        self._write(self.repo, "scripts/mavlink_trigger_node.py", "local dirty trigger\n")
+        self._write(self.repo, "local_notes.txt", "untracked\n")
+
+        result = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bundle), "--auto-stash"],
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self._git(self.repo, "rev-parse", "HEAD"), self._git(self.upstream, "rev-parse", "HEAD"))
+        self.assertEqual((self.repo / "scripts/mavlink_trigger_node.py").read_text(), "latest remote code\n")
+        self.assertEqual(self._git(self.repo, "show", "refs/stash:scripts/mavlink_trigger_node.py"), "local dirty trigger")
+        self.assertEqual(self._git(self.repo, "show", "refs/stash^3:local_notes.txt"), "untracked")
+
+    def test_hotspot_import_invalid_bundle_fails_before_stopping_running_system(self):
+        self._prepare_hotspot_import()
+        events = self.root / "import.events"
+        self._write(
+            self.repo,
+            "scripts/stop_usv_all.sh",
+            f"#!/usr/bin/env bash\nprintf 'stop\\n' >> '{events}'\n",
+        )
+        bad_bundle = self.root / "corrupt.bundle"
+        bad_bundle.write_text("not a valid git bundle\n", encoding="utf-8")
+
+        result = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bad_bundle), "--restart"],
+            check=False,
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(events.exists(), "corrupt bundle must not stop running system")
+
 
 if __name__ == "__main__":
     unittest.main()

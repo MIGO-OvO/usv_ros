@@ -1,12 +1,12 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # USV Wi-Fi Hotspot Stop Script
-# 关闭 USV_AP 热点连接，并尽量释放 wlan0。
+# 关闭 USV_AP 热点连接，并尽量释放热点网卡（默认 wlan1）。
 # 若启动热点前记录了上一个 WiFi 连接，则自动尝试回连。
 
 set -euo pipefail
 
 CON_NAME="${HOTSPOT_CONN_NAME:-USV_AP}"
-INTERFACE="${HOTSPOT_IFACE:-wlan0}"
+INTERFACE="${HOTSPOT_IFACE:-wlan1}"
 WS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RUN_DIR="$WS_DIR/.usv_run"
 PREV_WIFI_FILE="$RUN_DIR/previous_wifi_connection"
