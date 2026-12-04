@@ -1006,7 +1006,8 @@ class USVMavlinkRouterBridge(object):
                         if isinstance(raw_text, bytes):
                             raw_text = raw_text.decode("utf-8", errors="ignore")
                         text = str(raw_text or "").rstrip("\x00").strip()
-                        if "mission complete" in " ".join(text.lower().split()):
+                        if (not text.startswith("USVE1:")
+                                and " ".join(text.lower().split()) == "mission complete"):
                             self._publish_fcu_command("mission_complete", {"text": text}, "fcu_mission_complete")
                 except Exception:
                     pass

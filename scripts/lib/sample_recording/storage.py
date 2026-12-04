@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timezone
 from typing import Mapping, Optional
 
-from .models import make_window, normalize_gps_payload, normalize_manual_result, safe_id
+from .models import coerce_received_at_ms, make_window, normalize_gps_payload, normalize_manual_result, safe_id
 from .summary import SpectrometerSummaryBuilder
 from .downsampling import MinMaxSeries
 
@@ -22,6 +22,7 @@ class SampleRecordingStorage(object):
         self._last_fsync_at = {}
         self._raw_file_handles = {}
         self._last_raw_received_ms = {}
+        self._last_track_received_ms = {}
         self._write_lock = threading.RLock()
 
     def close(self) -> None:
@@ -126,23 +127,14 @@ class SampleRecordingStorage(object):
         path = self._raw_abspath(str(raw_file))
         frame_data = dict(frame)
         with self._write_lock:
-            raw_ms = frame_data.get("received_at_ms")
-            if raw_ms is None and frame_data.get("received_at") is not None:
-                try:
-                    raw_ms = float(round(float(frame_data["received_at"]) * 1000.0))
-                except (TypeError, ValueError):
-                    raw_ms = None
+            raw_ms = coerce_received_at_ms(
+                frame_data.get("received_at_ms"),
+                frame_data.get("received_at"),
+                min_ms=self._last_raw_received_ms.get(sample_id),
+            )
             if raw_ms is not None:
-                try:
-                    raw_ms = float(raw_ms)
-                    if math.isfinite(raw_ms):
-                        prev_ms = self._last_raw_received_ms.get(sample_id)
-                        if prev_ms is not None and raw_ms < prev_ms:
-                            raw_ms = prev_ms
-                        self._last_raw_received_ms[sample_id] = raw_ms
-                        frame_data["received_at_ms"] = int(round(raw_ms))
-                except (TypeError, ValueError):
-                    pass
+                self._last_raw_received_ms[sample_id] = raw_ms
+                frame_data["received_at_ms"] = int(round(raw_ms))
             file_obj = self._open_raw_file(path)
             file_obj.write(json.dumps(frame_data, ensure_ascii=False, separators=(",", ":")) + "\n")
             # 让进行中的窗口也能被读取；持久化屏障仍按间隔执行，避免每帧 fsync。
@@ -209,6 +201,7 @@ class SampleRecordingStorage(object):
             window["gps_latest"] = gps or window.get("gps_latest")
             raw_file = window.get("spectrometer", {}).get("raw_file") if isinstance(window.get("spectrometer"), dict) else None
             self._force_sync_raw_file(raw_file)
+            self._last_raw_received_ms.pop(window.get("sample_id"), None)
             builder = self._builders.pop(window.get("sample_id"), None)
             if builder is None:
                 builder = SpectrometerSummaryBuilder()
@@ -260,10 +253,23 @@ class SampleRecordingStorage(object):
         if not points:
             return
         path = self.track_abspath(mission_id)
+        mission_key = str(mission_id)
         with self._write_lock:
             file_obj = self._open_raw_file(path)
+            last_ms = self._last_track_received_ms.get(mission_key)
             for point in points:
-                file_obj.write(json.dumps(dict(point), ensure_ascii=False, separators=(",", ":")) + "\n")
+                point_data = dict(point)
+                clamped_ms = coerce_received_at_ms(
+                    point_data.get("received_at_ms"),
+                    point_data.get("received_at"),
+                    min_ms=last_ms,
+                )
+                if clamped_ms is not None:
+                    last_ms = clamped_ms
+                    point_data["received_at_ms"] = clamped_ms
+                file_obj.write(json.dumps(point_data, ensure_ascii=False, separators=(",", ":")) + "\n")
+            if last_ms is not None:
+                self._last_track_received_ms[mission_key] = last_ms
             file_obj.flush()
             now = time.monotonic()
             last_fsync_at = self._last_fsync_at.get(path)

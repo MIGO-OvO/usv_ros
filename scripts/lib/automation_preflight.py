@@ -1,4 +1,5 @@
 """Bounded, feedback-driven preparation before AutomationEngine (Python 3.8)."""
+from collections import namedtuple
 import json
 import math
 import threading
@@ -6,6 +7,10 @@ import time
 
 AXES = ('X', 'Y', 'Z', 'A')
 DEFAULT_PREFLIGHT = {'oil_axis': None, 'separation_turns': 0.0, 'separation_rpm': 5.0}
+InjectionPreflightSpec = namedtuple(
+    'InjectionPreflightSpec',
+    ('speed', 'lead_time_s', 'keep_running', 'already_running_s'),
+)
 
 
 def normalize_preflight(raw):
@@ -293,18 +298,22 @@ class AutomationPreflight:
     def _parse_injection_arg(injection):
         if not injection:
             return None
+        if isinstance(injection, InjectionPreflightSpec):
+            return injection
         if isinstance(injection, dict):
-            return (
+            return InjectionPreflightSpec(
                 int(injection['speed']),
                 float(injection.get('lead', injection.get('lead_time_s', 0.0))),
                 bool(injection.get('keep_running', False)),
                 max(0.0, float(injection.get('already_running_s', 0.0))),
             )
         if len(injection) >= 4:
-            return int(injection[0]), float(injection[1]), bool(injection[2]), max(0.0, float(injection[3]))
+            return InjectionPreflightSpec(
+                int(injection[0]), float(injection[1]), bool(injection[2]), max(0.0, float(injection[3]))
+            )
         if len(injection) == 3:
-            return int(injection[0]), float(injection[1]), bool(injection[2]), 0.0
-        return int(injection[0]), float(injection[1]), False, 0.0
+            return InjectionPreflightSpec(int(injection[0]), float(injection[1]), bool(injection[2]), 0.0)
+        return InjectionPreflightSpec(int(injection[0]), float(injection[1]), False, 0.0)
 
     @staticmethod
     def _pump_status_matches(reply, speed):
@@ -332,14 +341,16 @@ class AutomationPreflight:
                     raise ValueError('Invalid PID speed limits')
             except (TypeError, ValueError) as exc:
                 raise PreflightError('configuration_failed', 'Cannot use detector PID limits: %s' % exc)
-        parsed_injection = self._parse_injection_arg(injection)
-        keep_running = bool(parsed_injection and parsed_injection[2])
-        if parsed_injection:
-            speed = parsed_injection[0]
-            if keep_running:
+        spec = self._parse_injection_arg(injection)
+        verified_running_since = None
+        if spec:
+            if spec.keep_running:
                 status_reply = self.command('PUMP:STATUS', 'PUMP_STATUS:')
-                if not self._pump_status_matches(status_reply, speed):
-                    self.command('PUMP:SET:%d' % speed, 'PUMP_OK:SET=%d,ON' % speed)
+                if self._pump_status_matches(status_reply, spec.speed):
+                    verified_running_since = time.monotonic() - spec.already_running_s
+                else:
+                    self.command('PUMP:SET:%d' % spec.speed, 'PUMP_OK:SET=%d,ON' % spec.speed)
+                    verified_running_since = time.monotonic()
             else:
                 # Managed acquisition owns injection from this point. Confirm OFF
                 # before preparation even if a previous/manual output was left on.
@@ -377,18 +388,18 @@ class AutomationPreflight:
                 with self.lock:
                     self.travel = None
         self.stage('injection')
-        if parsed_injection:
-            speed, lead, keep_running, already_running_s = parsed_injection
-            if keep_running:
+        if spec:
+            if spec.keep_running:
                 status_reply = self.command('PUMP:STATUS', 'PUMP_STATUS:')
-                if not self._pump_status_matches(status_reply, speed):
-                    self.command('PUMP:SET:%d' % speed, 'PUMP_OK:SET=%d,ON' % speed)
-                    remaining_lead = lead
+                if not self._pump_status_matches(status_reply, spec.speed):
+                    self.command('PUMP:SET:%d' % spec.speed, 'PUMP_OK:SET=%d,ON' % spec.speed)
+                    remaining_lead = spec.lead_time_s
                 else:
-                    remaining_lead = max(0.0, lead - already_running_s)
+                    elapsed = max(0.0, time.monotonic() - verified_running_since) if verified_running_since is not None else 0.0
+                    remaining_lead = max(0.0, spec.lead_time_s - elapsed)
             else:
-                self.command('PUMP:SET:%d' % speed, 'PUMP_OK:SET=%d,ON' % speed)
-                remaining_lead = lead
+                self.command('PUMP:SET:%d' % spec.speed, 'PUMP_OK:SET=%d,ON' % spec.speed)
+                remaining_lead = spec.lead_time_s
             deadline = time.monotonic() + remaining_lead
             while time.monotonic() < deadline:
                 self._check()

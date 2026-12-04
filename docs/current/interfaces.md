@@ -25,8 +25,8 @@
 | `/usv/system_health` | `std_msgs/String` | pub | Jetson、ROS 节点与 ESP32 聚合健康状态 |
 | `/usv/mission_status` | `std_msgs/String` | pub | 任务阶段（`IDLE`、`SAMPLING`、`RESUMING_AUTO` 等） |
 | `/usv/trigger_status` | `std_msgs/String` | pub | 触发状态（开始、停止、暂停、校准等） |
-| `/usv/sampling_owner` | `std_msgs/String` | pub/sub | 当前采样归属与租约续约心跳 |
-| `/usv/fcu_sampling` | `std_msgs/String` | pub/sub | 飞控 `31021` 航点采样 START 投递 |
+| `/usv/sampling_owner` | `std_msgs/String` | pub/sub | 当前采样归属、`injection_session_id` 与租约续约心跳 |
+| `/usv/fcu_sampling` | `std_msgs/String` | pub/sub | 飞控 `31021` 航点采样 START 投递与 `"mission_complete"` 完结事件 |
 | `/usv/sampling_result` | `std_msgs/String` | pub/sub | 采样接受与最终结果回报 |
 | `/usv/bridge_diagnostics` | `std_msgs/String` | pub | router bridge 诊断 JSON |
 | `/usv/gps_diagnostics` | `std_msgs/String` | pub | FCU 原始 GNSS 与定位绑定诊断 JSON（2 Hz） |
@@ -104,9 +104,10 @@ export USV_WEB_CONTROL_TOKEN="<至少16字符的随机令牌>"
 | `GET /api/data/mission/<id>/samples` | 采样窗口摘要列表（不含原始帧） |
 | `GET /api/data/mission/<id>/sample/<sample_id>` | 单个采样窗口元数据与摘要 |
 | `GET /api/data/mission/<id>/sample/<sample_id>/raw` | 读取窗口原始帧（支持 `limit`、`offset`） |
-| `GET /api/data/mission/<id>/sample/<sample_id>/raw.csv`、`GET /api/data/mission/<id>/raw.csv` | 单窗口或全任务高频原始分光 CSV |
+| `GET /api/data/mission/<id>/sample/<sample_id>/raw.csv`、`GET /api/data/mission/<id>/raw.csv` | 单窗口或全任务高频原始分光 CSV（含单调 `received_at_ms` 与 `loop_index`） |
 | `POST /api/data/mission/<id>/sample/<sample_id>/manual-result` | 写入人工化验浓度、单位、方法、记录人与备注 |
-| `GET /api/data/mission/<id>/csv`、`GET /api/data/mission/<id>/archive` | 低频任务摘要 CSV 与整任务 ZIP 归档 |
+| `GET /api/data/mission/<id>/track.csv` | 无截断高密 GNSS 轨迹 CSV（含 10 分钟预缓存 `preroll` 与 `gps_lost` 标记） |
+| `GET /api/data/mission/<id>/csv`、`GET /api/data/mission/<id>/archive` | 低频任务摘要 CSV 与整任务 ZIP 归档（含 `raw.csv`、`track.csv`、`raw/gnss_track.jsonl`） |
 | `GET /api/data/mission/<id>/geojson`、`GET /api/data/mission/<id>/surface` | 污染物 GeoJSON 与 IDW surface（支持 `metric`、`size`、`power`、`download=true`） |
 | `GET /api/map/live` | 当前任务实时点位、轨迹、污染物 surface 与走航门控状态 |
 | `GET/POST /api/lab/config`、`GET /api/lab/status`、`POST /api/lab/start\|stop` | 实验仿真配置、状态与启停 |
@@ -163,9 +164,9 @@ curl -X POST http://127.0.0.1:5000/api/hardware/apply \
 | 开环角度 | `XEFV5J90.000` | X 轴正转，5 RPM，90° |
 | 连续转动 | `XEFV5JG` | X 轴连续正转 |
 | 停止单轴 | `XDFV0J0` | X 轴停止 |
-| 全局停止与查询 | `STOPALL`、`PIDQUERY`、`ADS_STATUS:` | 停机确认、PID 参数查询与分光状态屏障 |
+| 全局停止与查询 | `STOPALL`、`PIDSTOP`、`PIDQUERY`、`ADS_STATUS:` | 停机确认（`PIDSTOP` 回 `PID_STOP:ALL`）、PID 参数查询与分光状态屏障 |
 | PID 参数 | `PIDCFG:0.14,0.015,0.06,1.0,8.0` | 配置 PID 增益与速度限幅 |
-| 进样泵 | `PUMP:ON`、`PUMP:OFF`、`PUMP:SET:60` | 开关与占空比/速度 |
+| 进样泵 | `PUMP:ON`、`PUMP:OFF`、`PUMP:SET:60`、`PUMP:STATUS` | 开关、占空比/速度设定与只读状态查询 |
 | I2C 映射 | `I2CMAP:X=0,Y=3,Z=4,A=7,SPEC=2` | TCA 通道映射 |
 | ADS 配置与启停 | `ADSCFG:CH=2,ADDR=0x40,AIN=AIN0,REF=AVDD,GAIN=1,DR=90,MODE=CONT,PR=20`、`ADSSTART`、`ADSSTOP` | 分光 ADC 参数与采集控制 |
 | 四轴绝对校准 | `CALXYZA` | 硬件校准命令（Preflight 与独立回零不发送此指令） |

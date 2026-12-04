@@ -1439,7 +1439,7 @@ class PumpControlNode(object):
                 return False, error
         cmd_upper = command.strip().upper()
         stop_confirmation = cmd_upper in (
-            'STOPALL', 'PIDQUERY', 'ADSSTOP', 'PIDSTOP',
+            'STOPALL', 'PIDQUERY', 'ADSSTOP', 'PIDSTOP', 'PUMP:OFF', 'PUMP:SET:0',
             self.command_generator.generate_stop_command().strip().upper(),
         ) or (cmd_upper == 'WATCHDOG:ARM' and self._watchdog_arming)
         fault_allowed = stop_confirmation or cmd_upper in ('ADSSTATUS?', 'I2CMAP?', 'PUMP:STATUS')
@@ -2009,6 +2009,14 @@ class PumpControlNode(object):
 
     def _should_preserve_mission_injection(self):
         return self._has_active_mission_injection()
+
+    def _can_preserve_injection(self, payload):
+        return bool(
+            isinstance(payload, dict)
+            and payload.get('preserve_injection') is True
+            and payload.get('reason') in ('finished', 'completed', 'survey_stop')
+            and self._should_preserve_mission_injection()
+        )
 
     def _injection_policy_for_automation(self):
         policy = self._normalize_injection_pump_policy(self.injection_pump_policy)
@@ -2959,7 +2967,7 @@ class PumpControlNode(object):
             self._execute_control_action('automation_cleanup', {'attempt_id': attempt})
             self._publish_automation_status('owner_lost')
         elif expired_session:
-            self._send_injection_pump_command(enabled=False)
+            self._confirm_injection_pump_stopped()
             self._publish_automation_status('owner_lost')
 
     def _accumulate_spectro_sample(self, data, received_at):
@@ -3372,11 +3380,7 @@ class PumpControlNode(object):
                     return cleanup in ('not_admitted', 'not_owned'), 'Attempt cancelled without stopping another owner', {
                         'cleanup': cleanup, 'attempt_id': attempt, 'owner_attempt_id': owner,
                     }
-                preserve_injection = bool(
-                    payload.get('preserve_injection') is True
-                    and payload.get('reason') in ('finished', 'completed')
-                    and self._should_preserve_mission_injection()
-                )
+                preserve_injection = self._can_preserve_injection(payload)
                 first_cmd = (self.command_generator.generate_pid_stop_command().strip()
                              if preserve_injection else 'STOPALL')
                 first_write = self._request_output_stop(first_cmd)
@@ -3392,24 +3396,29 @@ class PumpControlNode(object):
             return response.success, response.message, {}
         if action == 'injection_off':
             if self._automation_is_active():
+                preserved_session = None
+                with self.serial_lock:
+                    if isinstance(self._mission_injection_session, dict) and not payload.get('session_id'):
+                        preserved_session = dict(self._mission_injection_session)
+                        preserved_session['manual_override'] = True
+                        preserved_session['started_monotonic'] = None
                 response = self._auto_stop_callback(None)
+                if preserved_session is not None:
+                    with self.serial_lock:
+                        if self._mission_injection_session is None and self._controller_fault != 'disconnected':
+                            self._mission_injection_session = preserved_session
                 return response.success, response.message, self._injection_status_result()
             with self.serial_lock:
                 if isinstance(self._mission_injection_session, dict) and not payload.get('session_id'):
                     self._mission_injection_session['manual_override'] = True
+                    self._mission_injection_session['started_monotonic'] = None
                 if self._calibration.get('active'):
                     success = self._send_injection_pump_command(enabled=False)
                     if not success:
                         self._record_cleanup_result(False)
                     return success, 'Injection stop sent' if success else 'Injection stop failed', self._injection_status_result()
-                first_write = self._request_output_stop('PUMP:OFF')
-            try:
-                success = self._send_injection_pump_command(enabled=False) and first_write
-                if not success:
-                    self._record_cleanup_result(False)
-                return success, 'Injection stop sent' if success else 'Injection stop failed', self._injection_status_result()
-            finally:
-                self._finish_output_stop()
+            success = self._confirm_injection_pump_stopped()
+            return success, 'Injection stop sent' if success else 'Injection stop failed', self._injection_status_result()
         if action == 'mission_injection_stop':
             session_id = payload.get('session_id')
             with self.serial_lock:
@@ -3419,14 +3428,8 @@ class PumpControlNode(object):
                 self._mission_injection_session = None
                 if self._automation_is_active():
                     return True, 'Mission injection session cleared; active automation owns outputs', self._injection_status_result()
-                first_write = self._request_output_stop('PUMP:OFF')
-            try:
-                success = self._send_injection_pump_command(enabled=False) and first_write
-                if not success:
-                    self._record_cleanup_result(False)
-                return success, 'Mission injection stop sent' if success else 'Mission injection stop failed', self._injection_status_result()
-            finally:
-                self._finish_output_stop()
+            success = self._confirm_injection_pump_stopped()
+            return success, 'Mission injection stop sent' if success else 'Mission injection stop failed', self._injection_status_result()
         if action == 'spectrometer_stop':
             # Cancel a startup before waiting for the text transaction lock.
             # Real sampling cannot continue after acquisition is stopped.
@@ -3491,11 +3494,7 @@ class PumpControlNode(object):
                 return False, 'Cleanup requires attempt_id', {'cleanup': 'failed'}
             if attempt != self.sampling_context.get('attempt_id'):
                 return False, 'Cleanup owner was superseded', {'cleanup': 'superseded', 'attempt_id': attempt}
-            preserve_injection = bool(
-                payload.get('preserve_injection') is True
-                and payload.get('reason') in ('finished', 'completed')
-                and self._should_preserve_mission_injection()
-            )
+            preserve_injection = self._can_preserve_injection(payload)
             response = self._auto_stop_locked(
                 None,
                 confirm_stop=payload.get('confirm_stop') is True,
@@ -4182,7 +4181,8 @@ class PumpControlNode(object):
                 else:
                     speed = int(session.get('speed') or (injection['speed'] if injection else self.inject_pump_speed))
                     lead = float(injection['lead_time_s']) if injection else 0.0
-                    elapsed = max(0.0, time.monotonic() - float(session.get('started_monotonic', time.monotonic())))
+                    started_at = session.get('started_monotonic')
+                    elapsed = max(0.0, time.monotonic() - float(started_at)) if started_at is not None else 0.0
                     if speed <= 0:
                         raise ValueError('Injection pump pre-start speed must be positive')
                     injection_arg = (speed, lead, True, elapsed)
@@ -4194,6 +4194,10 @@ class PumpControlNode(object):
             with self._control_lock:
                 self._check_preflight_active()
                 self._automation_injection_prepared = bool(injection_arg)
+                if (injection_arg and isinstance(self._mission_injection_session, dict)
+                        and not self._mission_injection_session.get('manual_override')
+                        and self._mission_injection_session.get('started_monotonic') is None):
+                    self._mission_injection_session['started_monotonic'] = time.monotonic()
                 with preparation.lock:
                     preparation.state['active'] = False
                 if not self.automation_engine.start():
@@ -4267,7 +4271,15 @@ class PumpControlNode(object):
                 # used to veto every retry, so recovery never became possible.
                 success = bool(success and confirmed)
                 if confirmed:
-                    self._release_confirmed_stop_latches()
+                    if preserve_injection:
+                        with self._terminal_lock:
+                            self._cleanup_failed = False
+                        try:
+                            self.automation_engine.clear_cleanup_failure()
+                        except Exception as exc:
+                            rospy.logwarn('Engine latch release failed: %s', exc)
+                    else:
+                        self._release_confirmed_stop_latches()
                 self._record_cleanup_result(success)
         finally:
             self._stop_in_progress = self._stop_requested
@@ -4280,6 +4292,32 @@ class PumpControlNode(object):
         self._publish_status('automation: ' + status)
         return TriggerResponse(success=success, message=message)
 
+    def _confirm_injection_pump_stopped(self):
+        first_write = self._request_output_stop('PUMP:OFF')
+        try:
+            with self._control_lock:
+                connection = self.serial_conn
+                if not first_write or not connection or not connection.is_open:
+                    self._record_cleanup_result(False)
+                    self._controller_fault = self._controller_fault or 'cleanup_failed'
+                    return False
+                synced, _ = self._send_and_wait_text('PIDQUERY', ('PIDPARAM:',), ('CMD_ERR:',))
+                if not synced:
+                    self._record_cleanup_result(False)
+                    self._controller_fault = self._controller_fault or 'cleanup_failed'
+                    return False
+                confirmed, line = self._send_and_wait_text('PUMP:OFF', ('PUMP_OK:OFF',), ('PUMP_ERR:', 'CMD_ERR:'))
+                ok = bool(confirmed and line == 'PUMP_OK:OFF' and self.serial_conn is connection and connection.is_open)
+                if ok:
+                    self._update_injection_pump_state(enabled=False, response=line, error="")
+                    self._record_cleanup_result(True)
+                else:
+                    self._record_cleanup_result(False)
+                    self._controller_fault = self._controller_fault or 'cleanup_failed'
+                return ok
+        finally:
+            self._finish_output_stop()
+
     def _confirm_stepper_outputs_stopped_preserving_injection(self):
         connection = self.serial_conn
         if not connection or not connection.is_open:
@@ -4287,22 +4325,20 @@ class PumpControlNode(object):
         synced, _ = self._send_and_wait_text('PIDQUERY', ('PIDPARAM:',), ('CMD_ERR:',))
         if not synced:
             return False
-        self.send_command(self.command_generator.generate_pid_stop_command())
+        pid_stop_cmd = self.command_generator.generate_pid_stop_command().strip()
+        pid_ok, pid_line = self._send_and_wait_text(pid_stop_cmd, ('PID_STOP:ALL', 'CMD_OK'), ('CMD_ERR:', 'WATCHDOG_ERR:'))
+        if not (pid_ok and pid_line in ('PID_STOP:ALL', 'CMD_OK')):
+            return False
         stop_cmd = self.command_generator.generate_stop_command().strip()
         confirmed, line = self._send_and_wait_text(stop_cmd, ('CMD_OK',), ('CMD_ERR:', 'BUSY:', 'WATCHDOG_ERR:'))
         if not (confirmed and line == 'CMD_OK' and self.serial_conn is connection and connection.is_open):
             return False
         session = self._mission_injection_session
-        if isinstance(session, dict) and not session.get('manual_override') and int(session.get('speed', 0) or 0) > 0:
+        if isinstance(session, dict) and not session.get('manual_override'):
             ok, pump_line = self._send_and_wait_text('PUMP:STATUS', ('PUMP_STATUS:',), ('PUMP_ERR:',))
-            if not ok:
-                return False
-            if not pump_line.upper().startswith('PUMP_STATUS:ON'):
-                speed = int(session['speed'])
-                restarted, set_line = self._send_and_wait_text(
-                    'PUMP:SET:%d' % speed, ('PUMP_OK:SET=%d,ON' % speed,), ('PUMP_ERR:',))
-                if not (restarted and set_line == ('PUMP_OK:SET=%d,ON' % speed)):
-                    return False
+            if ok and not pump_line.upper().startswith('PUMP_STATUS:ON'):
+                self._update_injection_pump_state(enabled=False, response=pump_line, error="")
+                session['started_monotonic'] = None
         return True
 
     def _confirm_all_outputs_stopped(self):
