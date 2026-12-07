@@ -60,6 +60,7 @@ interface MappingProfileConfig {
   survey_min_speed_mps: number
   survey_max_speed_mps: number
   survey_require_valid_spectrometer: boolean
+  survey_continuous_mode: boolean
   survey_max_position_age_s: number
 }
 
@@ -108,6 +109,7 @@ const DEFAULT_MAPPING_PROFILE: MappingProfileConfig = {
   survey_min_speed_mps: 0.0,
   survey_max_speed_mps: 0.0,
   survey_require_valid_spectrometer: true,
+  survey_continuous_mode: true,
   survey_max_position_age_s: 5.0,
 }
 
@@ -503,6 +505,12 @@ export default function Settings() {
                           <span className="font-medium block">需要有效分光</span>
                         </span>
                         <Switch checked={mappingProfile.survey_require_valid_spectrometer} onCheckedChange={v => setMappingProfile(p => ({ ...p, survey_require_valid_spectrometer: v }))} />
+                    </label>
+                    <label className="flex items-center justify-between gap-3 rounded-md border bg-background/60 p-3 text-sm sm:border-0 sm:bg-transparent sm:p-0">
+                        <span>
+                          <span className="font-medium block">连续走航模式</span>
+                        </span>
+                        <Switch checked={mappingProfile.survey_continuous_mode} onCheckedChange={v => setMappingProfile(p => ({ ...p, survey_continuous_mode: v }))} />
                     </label>
                 </div>
                 <div className="flex flex-col gap-2 sm:flex-row">

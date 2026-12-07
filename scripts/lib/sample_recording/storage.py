@@ -51,6 +51,29 @@ class SampleRecordingStorage(object):
             min_ms=min_ms,
         )
 
+    def anchor_mission_clock(
+        self,
+        mission_id: object,
+        wall_time_ms: Optional[float] = None,
+        monotonic_ms: Optional[float] = None,
+    ) -> float:
+        mission_key = str(mission_id or "")
+        with self._write_lock:
+            existing = self._mission_clock_offset_ms.get(mission_key)
+            if existing is not None:
+                return existing
+            if wall_time_ms is None or not math.isfinite(float(wall_time_ms)):
+                wall_ms = float(round(time.time() * 1000.0))
+            else:
+                wall_ms = float(wall_time_ms)
+            if monotonic_ms is None or not math.isfinite(float(monotonic_ms)):
+                mono_ms = time.monotonic() * 1000.0
+            else:
+                mono_ms = float(monotonic_ms)
+            offset = wall_ms - mono_ms
+            self._mission_clock_offset_ms[mission_key] = offset
+            return offset
+
     def close(self) -> None:
         """Flush and close any still-open raw files (primarily for orderly service shutdown)."""
         with self._write_lock:
@@ -156,6 +179,8 @@ class SampleRecordingStorage(object):
         path = self._raw_abspath(str(raw_file))
         frame_data = dict(frame)
         with self._write_lock:
+            if window.get("state") == "closed":
+                raise ValueError("sample record already closed")
             mission_key = str(window.get("mission_id") or "")
             raw_ms = self._resolve_mission_timestamp_ms(
                 mission_key,

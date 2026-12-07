@@ -2014,11 +2014,28 @@ class PumpControlNode(object):
         self._mission_injection_session_gen = getattr(self, '_mission_injection_session_gen', 0) + 1
 
     def _has_active_mission_injection(self):
-        session = getattr(self, '_mission_injection_session', None)
-        return isinstance(session, dict) and bool(session.get('session_id'))
+        with self.serial_lock:
+            session = getattr(self, '_mission_injection_session', None)
+            return isinstance(session, dict) and bool(session.get('session_id'))
 
     def _should_preserve_mission_injection(self):
-        return self._has_active_mission_injection()
+        with self.serial_lock:
+            if self._controller_fault or getattr(self, '_cleanup_failed', False):
+                return False
+            return self._has_active_mission_injection()
+
+    def _is_mission_injection_keep_running_valid(self, expected_session_id=None, expected_gen=None):
+        with self.serial_lock:
+            if self._controller_fault or getattr(self, '_pending_injection_stop', False):
+                return False
+            session = getattr(self, '_mission_injection_session', None)
+            if not isinstance(session, dict) or not session.get('session_id'):
+                return False
+            if expected_session_id is not None and session.get('session_id') != expected_session_id:
+                return False
+            if expected_gen is not None and getattr(self, '_mission_injection_session_gen', 0) != expected_gen:
+                return False
+            return not session.get('manual_override')
 
     def _can_preserve_injection(self, payload):
         return bool(
@@ -2033,11 +2050,13 @@ class PumpControlNode(object):
         return policy if policy.get("mode") == "automation" else None
 
     def _start_injection_for_automation_policy(self, current=None):
-        if self._has_active_mission_injection():
-            if self._mission_injection_session.get('manual_override'):
-                return True
-            if self.inject_pump_enabled:
-                return True
+        with self.serial_lock:
+            session = dict(self._mission_injection_session) if isinstance(self._mission_injection_session, dict) else None
+            if isinstance(session, dict) and session.get('session_id'):
+                if session.get('manual_override'):
+                    return True
+                if self.inject_pump_enabled:
+                    return True
         policy = self._injection_policy_for_automation()
         if not policy:
             return True
@@ -2972,10 +2991,7 @@ class PumpControlNode(object):
                 if self._automation_is_active():
                     self._set_terminal_reason('owner_lost')
                 attempt = self.sampling_context['attempt_id']
-                if isinstance(self._mission_injection_session, dict) and (
-                        self._mission_injection_session.get('last_seen') is None
-                        or now - float(self._mission_injection_session['last_seen']) > 5.0):
-                    self._clear_mission_injection_session_locked()
+                self._clear_mission_injection_session_locked()
             session = self._mission_injection_session
             if (isinstance(session, dict) and session.get('session_id')
                     and session.get('last_seen') is not None
@@ -3659,10 +3675,14 @@ class PumpControlNode(object):
             if not isinstance(session_id, str) or not 1 <= len(session_id) <= 64:
                 return False, 'Invalid mission injection session_id', {}
             source = str(payload.get('source', 'auto_mission') or 'auto_mission')
+            raw_speed = payload.get('speed')
             try:
-                speed = max(1, min(100, int(float(payload.get('speed', self.inject_pump_speed) or self.inject_pump_speed))))
+                parsed_speed = int(float(raw_speed)) if raw_speed is not None else 0
             except (TypeError, ValueError):
-                speed = max(1, min(100, int(self.inject_pump_speed or 60)))
+                parsed_speed = 0
+            if parsed_speed <= 0:
+                parsed_speed = int(self.inject_pump_speed or 60) or 60
+            speed = max(1, min(100, parsed_speed))
             now = time.monotonic()
             with self.serial_lock:
                 existing = self._mission_injection_session
@@ -3787,11 +3807,15 @@ class PumpControlNode(object):
         return False, "Unknown control action: %s" % action, {}
 
     def _injection_status_result(self):
+        with self.serial_lock:
+            session = getattr(self, '_mission_injection_session', None)
+            session_id = session.get('session_id') if isinstance(session, dict) else None
         return {
             "enabled": self.inject_pump_enabled,
             "speed": self.inject_pump_speed,
             "last_response": self.inject_pump_last_response,
             "last_error": self.inject_pump_last_error,
+            "mission_injection_session_id": session_id,
         }
 
     def _cmd_callback(self, msg):
@@ -4221,7 +4245,12 @@ class PumpControlNode(object):
             motors = involved_axes(self.automation_engine.steps)
             zeros = load_zero_offsets(self.calibration_file, motors)
             injection = self._injection_policy_for_automation()
-            session = self._mission_injection_session
+            expected_sid = None
+            expected_gen = None
+            with self.serial_lock:
+                raw_session = getattr(self, '_mission_injection_session', None)
+                session = dict(raw_session) if isinstance(raw_session, dict) else None
+                session_gen = getattr(self, '_mission_injection_session_gen', 0)
             if isinstance(session, dict) and session.get('session_id'):
                 if session.get('manual_override'):
                     injection_arg = None
@@ -4232,19 +4261,33 @@ class PumpControlNode(object):
                     elapsed = max(0.0, time.monotonic() - float(started_at)) if started_at is not None else 0.0
                     if speed <= 0:
                         raise ValueError('Injection pump pre-start speed must be positive')
+                    expected_sid = session.get('session_id')
+                    expected_gen = session_gen
                     injection_arg = (speed, lead, True, elapsed)
             else:
                 if injection and injection['speed'] <= 0:
                     raise ValueError('Injection pump pre-start speed must be positive')
                 injection_arg = (injection['speed'], injection['lead_time_s']) if injection else None
-            preparation.run(motors, zeros, self.preflight_config, preparation.PID_PRECISION_DEG, injection_arg)
+            keep_running_check = (
+                (lambda sid=expected_sid, gen=expected_gen: self._is_mission_injection_keep_running_valid(sid, gen))
+                if expected_sid else None
+            )
+            preparation.run(
+                motors, zeros, self.preflight_config, preparation.PID_PRECISION_DEG,
+                injection_arg, keep_running_check=keep_running_check,
+            )
             with self._control_lock:
                 self._check_preflight_active()
                 self._automation_injection_prepared = bool(injection_arg)
-                if (injection_arg and isinstance(self._mission_injection_session, dict)
-                        and not self._mission_injection_session.get('manual_override')
-                        and self._mission_injection_session.get('started_monotonic') is None):
-                    self._mission_injection_session['started_monotonic'] = time.monotonic()
+                if injection_arg and expected_sid:
+                    with self.serial_lock:
+                        live_session = self._mission_injection_session
+                        if (isinstance(live_session, dict)
+                                and live_session.get('session_id') == expected_sid
+                                and getattr(self, '_mission_injection_session_gen', 0) == expected_gen
+                                and not live_session.get('manual_override')
+                                and live_session.get('started_monotonic') is None):
+                            live_session['started_monotonic'] = time.monotonic()
                 with preparation.lock:
                     preparation.state['active'] = False
                 if not self.automation_engine.start():
@@ -4307,7 +4350,11 @@ class PumpControlNode(object):
                     rospy.logerr('Automation stop exception: %s', exc)
             with self.serial_lock:
                 pending_inj_stop = bool(getattr(self, '_pending_injection_stop', False))
-                if preserve_injection and (pending_inj_stop or not self._has_active_mission_injection()):
+                if preserve_injection and (
+                        pending_inj_stop
+                        or self._controller_fault
+                        or getattr(self, '_cleanup_failed', False)
+                        or not self._has_active_mission_injection()):
                     preserve_injection = False
                 if not preserve_injection:
                     self._pending_injection_stop = False
@@ -4339,6 +4386,23 @@ class PumpControlNode(object):
                     else:
                         self._release_confirmed_stop_latches()
                 self._record_cleanup_result(success)
+            if preserve_injection:
+                with self.serial_lock:
+                    late_stop = bool(getattr(self, '_pending_injection_stop', False))
+                    need_full_inj_stop = bool(
+                        late_stop
+                        or self._controller_fault
+                        or getattr(self, '_cleanup_failed', False)
+                        or not self._has_active_mission_injection()
+                    )
+                    if need_full_inj_stop:
+                        self._pending_injection_stop = False
+                        preserve_injection = False
+                if need_full_inj_stop:
+                    inj_ok = bool(self._confirm_injection_pump_stopped())
+                    if not inj_ok:
+                        success = False
+                        self._record_cleanup_result(False)
             with self.serial_lock:
                 self._attempt_lease_active = False
                 self._owner_last_seen = None
@@ -4578,8 +4642,24 @@ class PumpControlNode(object):
                 self._owner_last_seen = None
             self._cleanup_automation_outputs(preserve_injection=preserve)
             if pending_inj_stop and not preserve:
-                if not self._confirm_injection_pump_stopped():
-                    self._record_cleanup_result(False)
+                if self._control_lock.acquire(blocking=False):
+                    try:
+                        if not self._confirm_injection_pump_stopped():
+                            self._record_cleanup_result(False)
+                    finally:
+                        self._control_lock.release()
+                else:
+                    with self._terminal_lock:
+                        stop_running = self._stop_in_progress
+                    if stop_running:
+                        with self.serial_lock:
+                            self._pending_injection_stop = True
+                    else:
+                        threading.Thread(
+                            target=self._confirm_injection_pump_stopped,
+                            name='DeferredInjectionStop',
+                            daemon=True,
+                        ).start()
             if self._cleanup_failed and status_lower == 'finished':
                 status = status_lower = 'failed'
             self._set_terminal_reason({'finished': 'completed', 'failed': 'unknown_error',
@@ -4705,6 +4785,11 @@ class PumpControlNode(object):
                          if self._last_valid_spectro_at is not None else None)
         owner_age_s = (round(now - self._owner_last_seen, 2)
                        if self._owner_last_seen is not None else None)
+        with self.serial_lock:
+            mission_session = getattr(self, '_mission_injection_session', None)
+            mission_injection_session_id = (
+                mission_session.get('session_id') if isinstance(mission_session, dict) else None
+            )
         payload = {
             "status": status_text,
             "source_monotonic": now,
@@ -4719,6 +4804,7 @@ class PumpControlNode(object):
             "sampling_context": dict(self.sampling_context),
             "sample_id": self.sampling_context.get('sample_id'),
             "source": self.sampling_context.get('source', 'unknown'),
+            "mission_injection_session_id": mission_injection_session_id,
             "controller_fault": self._controller_fault,
             "serial_recovering": self._serial_recovering,
             "serial_recovery_error": self._serial_recovery_error,

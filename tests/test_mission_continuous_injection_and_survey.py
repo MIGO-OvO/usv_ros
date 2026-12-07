@@ -397,14 +397,20 @@ class MissionContinuousInjectionTests(unittest.TestCase):
         self.assertTrue(trig._auto_mission_completed)
         self.assertTrue(trig._mission_injection_halted)
 
-        # Changing mission waypoints[1:] resets both flags and allows restart in AUTO + armed
+        # Changing mission waypoints[1:] clears completion flag while AUTO+armed,
+        # but keeps _mission_injection_halted latched until leaving AUTO or disarming.
         mission_wp2 = SimpleNamespace(command=16, x_lat=30.2, y_long=120.3, param1=0)
         new_wp_msg = SimpleNamespace(waypoints=[home_moved_wp, mission_wp2])
         trig._waypoints_cb(new_wp_msg)
-        deadline = time.monotonic() + 1.0
-        while not (trig._mission_injection_session_id and pump.inject_pump_enabled) and time.monotonic() < deadline:
-            time.sleep(0.01)
+        self.assertFalse(trig._auto_mission_completed)
+        self.assertTrue(trig._mission_injection_halted)
+        self.assertIsNone(trig._mission_injection_session_id)
+
+        # Disarming clears _mission_injection_halted, and re-arming in AUTO restarts session.
+        trig._state_cb(SimpleNamespace(connected=True, armed=False, mode='AUTO'))
         self.assertFalse(trig._mission_injection_halted)
+        trig._state_cb(SimpleNamespace(connected=True, armed=True, mode='AUTO'))
+        self._wait_injection_started(trig, pump)
         self.assertIsNotNone(trig._mission_injection_session_id)
 
     def test_manual_override_owner_timeout_and_31011_stop_all(self):
@@ -1071,6 +1077,203 @@ class UnderwayPrerollTrackAndArchiveTests(unittest.TestCase):
                 self.assertEqual(rows[0]['received_at_ms'], '123000')
             finally:
                 server.sample_storage.close()
+
+    def test_cross_audit_phase3_fixes_and_regressions(self):
+        # 1. DO_JUMP (seq rewind in state=3) does NOT emit mission_restarted; reconnect resets flags; STATUSTEXT settles >=2s.
+        bridge_mod = _load_compat_script('mission_inj_bridge_p3', 'scripts/usv_mavlink_router_bridge.py')
+        bridge = object.__new__(bridge_mod.USVMavlinkRouterBridge)
+        bridge._sys_id = 1
+        bridge._comp_id = 191
+        bridge._router_url = 'tcp:127.0.0.1:5760'
+        bridge._heartbeat_interval = 1.0
+        bridge._last_heartbeat = time.monotonic()
+        bridge._diag_last_report = time.monotonic()
+        bridge._boot_monotonic = time.monotonic()
+        bridge._router_connected_at = time.monotonic()
+        bridge._last_reconnect_attempt = 0.0
+        bridge._fcu_probe = None
+        bridge._last_fcu_roundtrip_at = None
+        bridge._fcu_seen = False
+        bridge._mission_state_complete = False
+        bridge._last_mission_seq = None
+        bridge._last_mission_state = None
+        bridge._last_mission_complete_statustext_at = None
+        bridge._ros_radio = None
+        bridge._transport = None
+        bridge._state_read_count = 0
+        bridge._diag_pub_errors = 0
+        bridge._lock = threading.Lock()
+        bridge._gps_cache = SimpleNamespace(ingest=lambda m: None, records={})
+        bridge._publish_diagnostics = lambda: None
+        bridge._request_fcu_probe = lambda now: None
+        published = []
+        bridge._publish_fcu_command = lambda action, params, label: published.append(action)
+
+        mono_clock = [100.0]
+        batch1 = [
+            # Active mission DO_JUMP: seq 5 -> seq 2 in state 3 must NOT emit mission_restarted
+            SimpleNamespace(get_type=lambda: 'MISSION_CURRENT', get_srcSystem=lambda: 1, get_srcComponent=lambda: 1, seq=5, mission_state=3),
+            SimpleNamespace(get_type=lambda: 'MISSION_CURRENT', get_srcSystem=lambda: 1, get_srcComponent=lambda: 1, seq=2, mission_state=3),
+            # Completion state=5 -> active state=3 emits mission_complete then mission_restarted
+            SimpleNamespace(get_type=lambda: 'MISSION_CURRENT', get_srcSystem=lambda: 1, get_srcComponent=lambda: 1, seq=2, mission_state=5),
+            SimpleNamespace(get_type=lambda: 'MISSION_CURRENT', get_srcSystem=lambda: 1, get_srcComponent=lambda: 1, seq=0, mission_state=3),
+            # STATUSTEXT Mission Complete followed immediately (<2s) by state=3 stays latched
+            SimpleNamespace(get_type=lambda: 'STATUSTEXT', get_srcSystem=lambda: 1, get_srcComponent=lambda: 1, text='Mission Complete'),
+            SimpleNamespace(get_type=lambda: 'MISSION_CURRENT', get_srcSystem=lambda: 1, get_srcComponent=lambda: 1, seq=3, mission_state=3),
+        ]
+        batch2 = [
+            SimpleNamespace(get_type=lambda: 'MISSION_CURRENT', get_srcSystem=lambda: 1, get_srcComponent=lambda: 1, seq=0, mission_state=3),
+        ]
+        queue = list(batch1)
+
+        def next_msg(**kw):
+            return queue.pop(0) if queue else None
+
+        bridge._conn = SimpleNamespace(recv_match=next_msg)
+        with patch.object(bridge_mod.time, 'monotonic', side_effect=lambda: mono_clock[0]):
+            bridge._receive_mavlink_messages()
+            mono_clock[0] = 102.5
+            queue.extend(batch2)
+            bridge._receive_mavlink_messages()
+        self.assertEqual(published, ['mission_complete', 'mission_restarted', 'mission_complete', 'mission_restarted'])
+
+        # 2. AutomationPreflight keep_running_check=False cancels keep_running optimization and sends PUMP:OFF.
+        sent_cmds = []
+
+        def fake_send(cmd, before_send=None):
+            if before_send:
+                before_send()
+            sent_cmds.append(cmd)
+            if cmd == 'PIDQUERY':
+                preflight.notify_text('PIDPARAM:1,1,1,1,6')
+            elif cmd == 'PUMP:OFF':
+                preflight.notify_text('PUMP_OK:OFF')
+            elif cmd.startswith('PUMP:SET:'):
+                preflight.notify_text('PUMP_OK:SET=%s,ON' % cmd.split(':')[2])
+            return True
+
+        preflight = AutomationPreflight(
+            fake_send,
+            lambda req=True: None,
+            lambda axes, require_health=False: {},
+            lambda: None,
+        )
+        preflight.run([], {}, {'oil_axis': None, 'separation_turns': 0.0, 'separation_rpm': 5.0}, 0.1, (60, 0.0, True, 1.0), keep_running_check=lambda: False)
+        self.assertIn('PUMP:OFF', sent_cmds)
+
+        # 3. _automation_status_cb syncs cleared mission_injection_session_id & latches halt on operator_stop;
+        # _fcu_cancellation_reason reports fcu_disarmed; continuous gate skips distance/speed;
+        # _stop_survey_locked emits terminal when was_sampling=False.
+        pump_mod, pump, trig_mod, trig, _, _ = MissionContinuousInjectionTests._build_pump_and_trigger(self)
+        trig._mission_injection_session_id = 'sess-active'
+        trig._mission_injection_source = 'auto_mission'
+        trig._mission_injection_in_flight = False
+        trig._automation_status_cb(_ros_str(json.dumps({
+            'status': 'stopped', 'terminal_reason': 'operator_stop', 'mission_injection_session_id': None,
+        })))
+        self.assertIsNone(trig._mission_injection_session_id)
+        self.assertTrue(trig._mission_injection_halted)
+
+        trig.mavros_state = SimpleNamespace(connected=True, armed=False, mode='AUTO')
+        trig._state_received_at = time.monotonic()
+        self.assertEqual(trig._fcu_cancellation_reason(), 'fcu_disarmed')
+
+        trig._last_survey_sample_position = {'lat': 30.0, 'lon': 120.0}
+        trig.last_linear_speed = 0.0
+        trig.latest_spectrometer_payload = {'valid': True, 'received_at': time.monotonic()}
+        ok_non_cont, reason_non_cont = trig._survey_gate_status(
+            {'mapping_profile': {'survey_min_speed_mps': 0.5, 'survey_min_distance_m': 10.0, 'survey_require_valid_spectrometer': True}},
+            continuous=False,
+        )
+        self.assertFalse(ok_non_cont)
+        self.assertEqual(reason_non_cont, 'speed_too_low')
+        ok_cont, _ = trig._survey_gate_status(
+            {'mapping_profile': {'survey_min_speed_mps': 0.5, 'survey_min_distance_m': 10.0, 'survey_require_valid_spectrometer': True}},
+            continuous=True,
+        )
+        self.assertTrue(ok_cont)
+
+        trig._survey_active = True
+        trig.is_sampling = False
+        trig._survey_owner_attempt_id = 'att-survey-gap'
+        trig._survey_request = {'command': 31015, 'session': 1, 'request': 2, 'sender_system': 255, 'sender_component': 190}
+        emitted_results = []
+        trig._publish_sampling_result = lambda ctx, outcome, rsn: emitted_results.append((ctx.get('attempt_id'), outcome, rsn))
+        trig._cleanup_sampling_attempt = lambda ctx, rsn, preserve_injection=False: (True, False)
+        trig._stop_survey_locked(reason='mission_complete')
+        self.assertEqual(emitted_results, [('att-survey-gap', 'succeeded', 'mission_complete')])
+        self.assertIsNone(trig._last_survey_sample_position)
+
+        # 4. PumpControlNode: speed fallback 60, owner_lost session clear, mission_injection_session_id in status,
+        # keep_running_check validity.
+        pump.inject_pump_speed = 0
+        pump.sampling_context = {'attempt_id': 'att-1'}
+        pump._owner_last_seen = time.monotonic() - 10.0
+        pump._attempt_lease_active = True
+        ok_start, _, status_start = pump._execute_control_action('mission_injection_start', {'session_id': 's60'})
+        self.assertTrue(ok_start)
+        self.assertEqual(pump._mission_injection_session['speed'], 60)
+        self.assertEqual(status_start['mission_injection_session_id'], 's60')
+        self.assertTrue(pump._is_mission_injection_keep_running_valid('s60', pump._mission_injection_session_gen))
+
+        pub_status = []
+        pump._last_automation_status_at = 0.0
+        pump.automation_status_pub = SimpleNamespace(publish=lambda m: pub_status.append(json.loads(m.data)))
+        pump._publish_automation_status('running')
+        self.assertEqual(pub_status[-1]['mission_injection_session_id'], 's60')
+
+        pump._execute_control_action = lambda act, pl: (True, 'ok', {})
+        pump._check_sampling_owner()
+        self.assertIsNone(pump._mission_injection_session)
+        self.assertFalse(pump._is_mission_injection_keep_running_valid('s60'))
+
+        # 5. Closed window guard, WebConfigServer NTP jump via _spectrometer_raw_cb + _gps_cb,
+        # legacy gps_valid normalization, and Settings.tsx survey_continuous_mode.
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = SampleRecordingStorage(tmp)
+            win = storage.start_window({'mission_id': 'm-closed'}, {'sample_id': 'w-closed'})
+            storage.close_window({'mission_id': 'm-closed', 'sample_windows': [win]}, win)
+            with self.assertRaises(ValueError):
+                storage.append_raw_frame(win, {'voltage': 1.0, 'valid': True})
+            storage.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server = WebConfigServer(standalone=True)
+            server.data_manager = MissionDataManager(tmp)
+            server.sample_storage = SampleRecordingStorage(tmp)
+            try:
+                from gps_fixtures import gps_evidence, gps_message
+                server._gps_evidence = gps_evidence()
+                legacy_lost = server._normalize_track_point_record({'gps_valid': False, 'wgs84_lat': 30.0, 'wgs84_lng': 120.0, 'received_at': 100.0})
+                self.assertFalse(legacy_lost['valid'])
+
+                t_mono = [10.0]
+                t_wall = [1000.0]
+                with patch('scripts.web_config_server.time.monotonic', side_effect=lambda: t_mono[0]), \
+                     patch('scripts.web_config_server.time.time', side_effect=lambda: t_wall[0]), \
+                     patch('scripts.web_config_server.rospy', SimpleNamespace(
+                         Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: t_wall[0])),
+                         loginfo=lambda *a, **kw: None, logwarn=lambda *a, **kw: None,
+                         get_param=lambda *a, **kw: a[1] if len(a) > 1 else None,
+                     )):
+                    server._trigger_status_cb(_ros_str('sampling_started'))
+                    mid = server.data_manager.current_mission_data['mission_id']
+                    server._spectrometer_raw_cb(_ros_str(json.dumps({
+                        'received_at': t_wall[0], 'monotonic_ms': t_mono[0] * 1000.0 + 500.0,
+                        'voltage': 1.5, 'valid': True, 'loop_index': 1,
+                    })))
+                    t_mono[0] = 12.0
+                    t_wall[0] = 700.0
+                    server._gps_cb(gps_message(lat=30.2, lon=120.3, status=0))
+                    raw_frames = list(server.sample_storage.iter_raw_frames(mid, server.current_sample_window['sample_id']))
+                    track_pts = list(server.sample_storage.iter_track_points(mid))
+                    self.assertEqual(track_pts[-1]['received_at_ms'] - raw_frames[-1]['received_at_ms'], 1500)
+                    server._trigger_status_cb(_ros_str('sampling_stopped'))
+            finally:
+                server.sample_storage.close()
+
+        settings_tsx = (Path(__file__).resolve().parents[1] / 'frontend' / 'src' / 'pages' / 'Settings.tsx').read_text(encoding='utf-8')
+        self.assertIn('survey_continuous_mode', settings_tsx)
 
 
 if __name__ == '__main__':

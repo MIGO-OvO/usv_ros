@@ -214,6 +214,7 @@ def normalize_raw_frame(
     frame = {
         "received_at": resolved_received_at,
         "received_at_ms": coerce_received_at_ms(payload.get("received_at_ms"), resolved_received_at),
+        "monotonic_ms": _finite_float(payload.get("monotonic_ms")),
         "source_timestamp_ms": _finite_float(payload.get("source_timestamp_ms", payload.get("timestamp_ms"))),
         "seq": int(payload["seq"]) if _finite_float(payload.get("seq")) is not None else None,
         "timestamp_ms": _finite_float(payload.get("timestamp_ms")),

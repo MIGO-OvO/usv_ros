@@ -13,7 +13,7 @@
 | `/usv/automation_steps` | `std_msgs/String` | pub/sub | 整套采样步骤 JSON |
 | `/usv/pump_angles` | `std_msgs/String` | pub | X/Y/Z/A 角度 JSON |
 | `/usv/pump_status` | `std_msgs/String` | pub | 泵和自动化状态 |
-| `/usv/automation_status` | `std_msgs/String` | pub | 进度、步骤、循环、PID、Preflight、分光诊断与终态原因 |
+| `/usv/automation_status` | `std_msgs/String` | pub | 进度、步骤、循环、PID、Preflight、分光诊断、`mission_injection_session_id` 与终态原因 |
 | `/usv/pump_pid_complete` | `std_msgs/String` | pub | PID 完成通知 |
 | `/usv/pump_pid_error` | `std_msgs/String` | pub | PID 误差 JSON |
 | `/usv/injection_pump_status` | `std_msgs/String` | pub | 进样泵状态 JSON |

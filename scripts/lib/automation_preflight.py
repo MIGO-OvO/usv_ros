@@ -331,7 +331,7 @@ class AutomationPreflight:
                     return False
         return False
 
-    def run(self, motors, zeros, policy, precision, injection):
+    def run(self, motors, zeros, policy, precision, injection, keep_running_check=None):
         # Ordered firmware text processing drains previous command replies.
         pid_reply = self.command('PIDQUERY', 'PIDPARAM:')
         if policy['separation_turns'] > 0:
@@ -344,7 +344,11 @@ class AutomationPreflight:
         spec = self._parse_injection_arg(injection)
         verified_running_since = None
         if spec:
-            if spec.keep_running:
+            keep_running_active = bool(
+                spec.keep_running
+                and (keep_running_check is None or keep_running_check())
+            )
+            if keep_running_active:
                 status_reply = self.command('PUMP:STATUS', 'PUMP_STATUS:')
                 if self._pump_status_matches(status_reply, spec.speed):
                     verified_running_since = time.monotonic() - spec.already_running_s
@@ -389,7 +393,11 @@ class AutomationPreflight:
                     self.travel = None
         self.stage('injection')
         if spec:
-            if spec.keep_running:
+            keep_running_active = bool(
+                spec.keep_running
+                and (keep_running_check is None or keep_running_check())
+            )
+            if keep_running_active:
                 status_reply = self.command('PUMP:STATUS', 'PUMP_STATUS:')
                 if not self._pump_status_matches(status_reply, spec.speed):
                     self.command('PUMP:SET:%d' % spec.speed, 'PUMP_OK:SET=%d,ON' % spec.speed)
