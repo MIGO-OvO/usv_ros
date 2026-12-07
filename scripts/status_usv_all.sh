@@ -120,7 +120,7 @@ get_default_iface() {
         return 0
     fi
 
-    ip route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}' | head -n 1
+    ip route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}'
 }
 
 is_management_iface() {

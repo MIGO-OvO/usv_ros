@@ -102,11 +102,43 @@ main() {
         return 2
     fi
 
-    local BEFORE_HEAD
+    local BEFORE_HEAD BEFORE_HEAD_FULL
     BEFORE_HEAD="$(git -C "$PKG_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    BEFORE_HEAD_FULL="$(git -C "$PKG_DIR" rev-parse HEAD 2>/dev/null || echo "$BEFORE_HEAD")"
     log_import "repo=$PKG_DIR"
-    log_import "before_head=$BEFORE_HEAD"
+    log_import "before_head=$BEFORE_HEAD ($BEFORE_HEAD_FULL)"
     log_import "bundle=$BUNDLE_PATH"
+
+    local LOCK_OPEN="false"
+    release_lock() {
+        if [[ "${LOCK_OPEN:-false}" == "true" ]]; then
+            exec 9>&-
+            LOCK_OPEN="false"
+        fi
+    }
+    trap release_lock RETURN EXIT
+    if command -v flock >/dev/null 2>&1; then
+        ensure_run_dirs
+        exec 9>"$RUN_DIR/hotspot_import.lock"
+        if ! flock -n 9; then
+            exec 9>&-
+            log_import "ERROR: another hotspot import is already running"
+            return 1
+        fi
+        LOCK_OPEN="true"
+    fi
+
+    local git_dir marker
+    git_dir="$(git -C "$PKG_DIR" rev-parse --git-dir 2>/dev/null || true)"
+    if [[ -n "$git_dir" ]]; then
+        [[ "$git_dir" != /* ]] && git_dir="$PKG_DIR/$git_dir"
+        for marker in MERGE_HEAD REBASE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+            if [[ -e "$git_dir/$marker" ]]; then
+                log_import "ERROR: repo has unfinished git operation ($marker): resolve or abort before importing"
+                return 1
+            fi
+        done
+    fi
 
     log_import "verify bundle"
     git -C "$PKG_DIR" bundle verify "$BUNDLE_PATH"
@@ -129,26 +161,13 @@ main() {
         return 1
     fi
 
-    local LOCK_OPEN="false"
-    if command -v flock >/dev/null 2>&1; then
-        ensure_run_dirs
-        exec 9>"$RUN_DIR/hotspot_import.lock"
-        if ! flock -n 9; then
-            exec 9>&-
-            log_import "ERROR: another hotspot import is already running"
-            return 1
-        fi
-        LOCK_OPEN="true"
-    fi
-
     if [[ "$DO_RESTART" == "true" ]]; then
-        bash "$SCRIPT_DIR/stop_usv_all.sh"
+        bash "$SCRIPT_DIR/stop_usv_all.sh" 9>&-
     else
         if [[ -f "$RUN_DIR/usv_system.pid" ]]; then
             local pid
             pid="$(cat "$RUN_DIR/usv_system.pid" 2>/dev/null || true)"
             if [[ -n "$pid" ]] && is_pid_running "$pid"; then
-                [[ "$LOCK_OPEN" == "true" ]] && exec 9>&-
                 log_import "ERROR: system is running. Run usvoff first, or use --restart."
                 return 1
             fi
@@ -161,9 +180,11 @@ main() {
         if [[ -n "$repo_status" ]]; then
             if [[ "$AUTO_STASH" == "true" ]]; then
                 log_import "back up local changes (including untracked files) before import"
-                if ! git -C "$PKG_DIR" -c core.fileMode=false stash push --include-untracked \
+                if ! git -C "$PKG_DIR" -c core.fileMode=false \
+                    -c "user.name=${GIT_AUTHOR_NAME:-usvimport}" \
+                    -c "user.email=${GIT_AUTHOR_EMAIL:-usvimport@localhost}" \
+                    stash push --include-untracked \
                     -m "usvimport auto-stash before import $(date -u +%Y-%m-%dT%H:%M:%SZ)"; then
-                    [[ "$LOCK_OPEN" == "true" ]] && exec 9>&-
                     log_import "ERROR: could not stash local changes; import stopped."
                     return 1
                 fi
@@ -176,12 +197,10 @@ main() {
 
                 repo_status="$(git -C "$PKG_DIR" -c core.fileMode=false status --porcelain --untracked-files=all)"
                 if [[ -n "$repo_status" ]]; then
-                    [[ "$LOCK_OPEN" == "true" ]] && exec 9>&-
                     log_import "ERROR: local changes remain after stashing; import stopped."
                     return 1
                 fi
             else
-                [[ "$LOCK_OPEN" == "true" ]] && exec 9>&-
                 log_import "ERROR: local repo has uncommitted changes: $PKG_DIR"
                 log_import "Run git status, commit/stash changes, or pass --auto-stash."
                 return 1
@@ -191,8 +210,7 @@ main() {
 
     log_import "merge --ff-only $REMOTE_REF"
     if ! git -C "$PKG_DIR" -c core.fileMode=false merge --ff-only "$REMOTE_REF"; then
-        [[ "$LOCK_OPEN" == "true" ]] && exec 9>&-
-        log_import "ERROR: merge failed; rollback target: $BEFORE_HEAD"
+        log_import "ERROR: merge failed; rollback target: $BEFORE_HEAD_FULL"
         return 1
     fi
 
@@ -200,8 +218,7 @@ main() {
 
     if [[ "$DO_BUILD" == "true" ]]; then
         if [[ ! -f "$ROS_SETUP" ]]; then
-            [[ "$LOCK_OPEN" == "true" ]] && exec 9>&-
-            log_import "ERROR: Install ROS Noetic before building (rollback: git -C \"$PKG_DIR\" reset --hard $BEFORE_HEAD)"
+            log_import "ERROR: Install ROS Noetic before building (rollback: git -C \"$PKG_DIR\" reset --hard $BEFORE_HEAD_FULL)"
             return 1
         fi
         set +u
@@ -210,25 +227,21 @@ main() {
         set -u
         log_import "catkin_make: $WS_DIR"
         if ! (cd "$WS_DIR" && catkin_make); then
-            [[ "$LOCK_OPEN" == "true" ]] && exec 9>&-
-            log_import "ERROR: catkin_make failed after updating to $(git -C "$PKG_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown); rollback: git -C \"$PKG_DIR\" reset --hard $BEFORE_HEAD"
+            log_import "ERROR: catkin_make failed after updating to $(git -C "$PKG_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown); rollback: git -C \"$PKG_DIR\" reset --hard $BEFORE_HEAD_FULL"
             return 1
         fi
-    fi
-
-    if [[ "$LOCK_OPEN" == "true" ]]; then
-        exec 9>&-
-        LOCK_OPEN="false"
     fi
 
     if [[ "$DO_RESTART" == "true" ]]; then
-        if ! bash "$SCRIPT_DIR/start_usv_all.sh"; then
-            log_import "ERROR: start_usv_all.sh failed after updating from $BEFORE_HEAD; cleaning up partial services"
-            bash "$SCRIPT_DIR/stop_usv_all.sh" || true
-            log_import "Rollback hint: git -C \"$PKG_DIR\" reset --hard $BEFORE_HEAD"
+        if ! bash "$SCRIPT_DIR/start_usv_all.sh" 9>&-; then
+            log_import "ERROR: start_usv_all.sh failed after updating from $BEFORE_HEAD_FULL; cleaning up partial services"
+            bash "$SCRIPT_DIR/stop_usv_all.sh" 9>&- || true
+            log_import "Rollback hint: git -C \"$PKG_DIR\" reset --hard $BEFORE_HEAD_FULL"
             return 1
         fi
     fi
+
+    release_lock
 
     local AFTER_HEAD
     AFTER_HEAD="$(git -C "$PKG_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"

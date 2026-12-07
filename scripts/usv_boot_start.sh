@@ -30,7 +30,10 @@ HOTSPOT_READY="false"
 
 prepare_boot_log() {
     mkdir -p "$RUN_DIR" "$LOG_DIR"
-    touch "$BOOT_CHECK_LOG_FILE"
+    if [[ -s "$BOOT_CHECK_LOG_FILE" ]]; then
+        cp -f "$BOOT_CHECK_LOG_FILE" "${BOOT_CHECK_LOG_FILE}.prev" 2>/dev/null || true
+    fi
+    : > "$BOOT_CHECK_LOG_FILE"
     if [[ "$(id -u)" -eq 0 && "$USV_RUN_USER" != "root" ]]; then
         chown -R "$USV_RUN_USER:$USV_RUN_USER" "$RUN_DIR" >/dev/null 2>&1 || true
     fi
@@ -146,7 +149,7 @@ configure_internet_wifi_band() {
 wait_for_hotspot() {
     log_boot "wait hotspot ip=$HOTSPOT_IP iface=$HOTSPOT_IFACE"
     for _ in $(seq 1 "$USV_BOOT_WAIT_SECONDS"); do
-        if ip -4 addr show "$HOTSPOT_IFACE" 2>/dev/null | grep -Fq "$HOTSPOT_IP/"; then
+        if ip -4 addr show "$HOTSPOT_IFACE" 2>/dev/null | grep -Fq "inet $HOTSPOT_IP/"; then
             log_boot "hotspot ip ready"
             return 0
         fi
@@ -211,15 +214,36 @@ should_keep_hotspot_on_boot_error() {
 }
 
 is_hotspot_already_ready() {
-    nmcli -t -f NAME,DEVICE,TYPE con show --active 2>/dev/null | awk -F: \
+    local active_uuid expected_band actual_ssid actual_mode actual_band actual_channel actual_psk
+    active_uuid="$(nmcli -t -f UUID,NAME,DEVICE,TYPE con show --active 2>/dev/null | awk -F: \
         -v conn="$HOTSPOT_CONN_NAME" -v iface="$HOTSPOT_IFACE" \
-        '$1==conn && $2==iface && $3=="802-11-wireless" {found=1} END {exit(found?0:1)}' || return 1
-    ip -4 addr show "$HOTSPOT_IFACE" 2>/dev/null | grep -Fq "$HOTSPOT_IP/" || return 1
-    nmcli -g 802-11-wireless.ssid con show "$HOTSPOT_CONN_NAME" 2>/dev/null | grep -Fxq "$USV_HOTSPOT_SSID" || return 1
+        '$2==conn && $3==iface && $4=="802-11-wireless" {print $1; exit}')"
+    [[ -n "$active_uuid" ]] || return 1
+    ip -4 addr show "$HOTSPOT_IFACE" 2>/dev/null | grep -Fq "inet $HOTSPOT_IP/" || return 1
+    actual_ssid="$(nmcli -g 802-11-wireless.ssid con show uuid "$active_uuid" 2>/dev/null | head -n 1 || true)"
+    [[ "$actual_ssid" == "$USV_HOTSPOT_SSID" ]] || return 1
+    actual_mode="$(nmcli -g 802-11-wireless.mode con show uuid "$active_uuid" 2>/dev/null | head -n 1 || true)"
+    [[ -z "$actual_mode" || "$actual_mode" == "ap" ]] || return 1
+    expected_band="$(normalize_nm_wifi_band "$HOTSPOT_BAND" 2>/dev/null || true)"
+    actual_band="$(nmcli -g 802-11-wireless.band con show uuid "$active_uuid" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$expected_band" && -n "$actual_band" && "$actual_band" != "$expected_band" ]]; then
+        return 1
+    fi
+    actual_channel="$(nmcli -g 802-11-wireless.channel con show uuid "$active_uuid" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$HOTSPOT_CHANNEL" && -n "$actual_channel" && "$actual_channel" != "0" && "$actual_channel" != "$HOTSPOT_CHANNEL" ]]; then
+        return 1
+    fi
+    actual_psk="$(nmcli --show-secrets -g 802-11-wireless-security.psk con show uuid "$active_uuid" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$actual_psk" && "$actual_psk" != "$USV_HOTSPOT_PASSWORD" ]]; then
+        return 1
+    fi
+    return 0
 }
 
 cleanup_on_error() {
-    local exit_code=$?
+    local exit_code="${1:-$?}"
+    set +e
+    trap - ERR TERM INT
     log_boot "ERROR: boot start failed, cleanup begin (exit=$exit_code)"
     if [[ "$STARTED_ROS" == "true" ]]; then
         run_as_usv_user bash "$SCRIPT_DIR/stop_usv_all.sh" | tee -a "$BOOT_CHECK_LOG_FILE" || true
@@ -243,11 +267,9 @@ cleanup_on_error() {
 
 main() {
     prepare_boot_log
-    if [[ -s "$BOOT_CHECK_LOG_FILE" ]]; then
-        cp -f "$BOOT_CHECK_LOG_FILE" "${BOOT_CHECK_LOG_FILE}.prev" 2>/dev/null || true
-    fi
-    : > "$BOOT_CHECK_LOG_FILE"
     trap cleanup_on_error ERR
+    trap 'cleanup_on_error 143' TERM
+    trap 'cleanup_on_error 130' INT
 
     log_boot "boot start"
     log_boot "run_user=$USV_RUN_USER ssid=$USV_HOTSPOT_SSID hotspot=$USV_ENABLE_HOTSPOT internet_iface=$INTERNET_IFACE internet_band=$INTERNET_BAND hotspot_iface=$HOTSPOT_IFACE band=$HOTSPOT_BAND channel=$HOTSPOT_CHANNEL strict=$USV_STRICT_SELF_CHECK"
@@ -258,7 +280,6 @@ main() {
         require_command ip
     fi
     require_command runuser
-    require_command "$MAVLINK_ROUTERD_BIN"
 
     configure_internet_wifi_band
 
@@ -275,6 +296,8 @@ main() {
     else
         log_boot "skip hotspot setup: disabled"
     fi
+
+    require_command "$MAVLINK_ROUTERD_BIN"
 
     STARTED_ROS="true"
     run_as_usv_user bash "$SCRIPT_DIR/start_usv_all.sh"

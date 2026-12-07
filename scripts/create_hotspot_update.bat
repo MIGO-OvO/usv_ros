@@ -48,10 +48,15 @@ if /i "%~1"=="--no-auto-stash" (
     goto parse_args
 )
 set "CUR_ARG=%~1"
-if "%CUR_ARG:~0,1%"=="-" (
+setlocal EnableDelayedExpansion
+set "IS_OPT=0"
+if "!CUR_ARG:~0,1!"=="-" set "IS_OPT=1"
+if "!IS_OPT!"=="1" (
+    endlocal
     echo [usv-hotspot-update] ERROR: unknown option: %~1
     exit /b 2
 )
+endlocal
 if not defined TARGET (
     set "TARGET=%~1"
 ) else if not defined REMOTE_BUNDLE (

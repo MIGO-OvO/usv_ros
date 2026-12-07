@@ -24,6 +24,7 @@ HOTSPOT_ALLOW_INTERNET_IFACE="${HOTSPOT_ALLOW_INTERNET_IFACE:-false}"
 USV_BOOT_WAIT_SECONDS="${USV_BOOT_WAIT_SECONDS:-90}"
 USV_STRICT_SELF_CHECK="${USV_STRICT_SELF_CHECK:-true}"
 USV_KEEP_HOTSPOT_ON_BOOT_ERROR="${USV_KEEP_HOTSPOT_ON_BOOT_ERROR:-true}"
+USV_STOP_HOTSPOT="${USV_STOP_HOTSPOT:-false}"
 USV_BOOT_START_NOW="${USV_BOOT_START_NOW:-false}"
 
 log() {
@@ -44,20 +45,35 @@ escape_systemd_env() {
     printf "%s" "$value"
 }
 
+systemd_major_version() {
+    local ver=""
+    if command -v systemctl >/dev/null 2>&1; then
+        ver="$(systemctl --version 2>/dev/null | awk 'NR==1 && $2 ~ /^[0-9]+$/ {print $2; exit}')"
+    fi
+    echo "${ver:-245}"
+}
+
 write_service() {
-    local esc_ssid esc_password esc_user esc_script_dir esc_ws_dir
+    local esc_ssid esc_password esc_user esc_script_dir esc_ws_dir sd_major restart_block
     esc_ssid="$(escape_systemd_env "$SSID")"
     esc_password="$(escape_systemd_env "$PASSWORD")"
     esc_user="$(escape_systemd_env "$RUN_USER")"
     esc_script_dir="$(escape_systemd_env "$SCRIPT_DIR")"
     esc_ws_dir="$(escape_systemd_env "$WS_DIR")"
+    sd_major="$(systemd_major_version)"
+    if (( sd_major >= 244 )); then
+        restart_block=$'Restart=on-failure\nRestartSec=10'
+    else
+        log "WARN: systemd $sd_major < 244 does not support Restart=on-failure on Type=oneshot; falling back to Restart=no"
+        restart_block="Restart=no"
+    fi
 
     cat > "$SERVICE_PATH" <<EOF
 [Unit]
 Description=USV ROS payload and Wi-Fi hotspot boot service
 After=NetworkManager.service network-online.target
 Wants=NetworkManager.service
-StartLimitIntervalSec=300
+StartLimitIntervalSec=900
 StartLimitBurst=3
 
 [Service]
@@ -82,12 +98,12 @@ Environment="HOTSPOT_ALLOW_INTERNET_IFACE=$HOTSPOT_ALLOW_INTERNET_IFACE"
 Environment="USV_BOOT_WAIT_SECONDS=$USV_BOOT_WAIT_SECONDS"
 Environment="USV_STRICT_SELF_CHECK=$USV_STRICT_SELF_CHECK"
 Environment="USV_KEEP_HOTSPOT_ON_BOOT_ERROR=$USV_KEEP_HOTSPOT_ON_BOOT_ERROR"
+Environment="USV_STOP_HOTSPOT=$USV_STOP_HOTSPOT"
 ExecStart=/usr/bin/env bash "$esc_script_dir/usv_boot_start.sh"
 ExecStop=/usr/bin/env bash "$esc_script_dir/usv_boot_stop.sh"
-TimeoutStartSec=180
+TimeoutStartSec=270
 TimeoutStopSec=60
-Restart=on-failure
-RestartSec=10
+$restart_block
 
 [Install]
 WantedBy=multi-user.target

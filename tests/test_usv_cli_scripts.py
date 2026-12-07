@@ -304,7 +304,8 @@ class UsvCliScriptTests(unittest.TestCase):
         create_bat = (SCRIPTS_DIR / "create_hotspot_update.bat").read_text(encoding="utf-8")
         self.assertIn("push_hotspot_update.ps1", create_bat)
         self.assertIn("--deploy", create_bat)
-        self.assertNotIn("EnableDelayedExpansion", create_bat)
+        self.assertIn("!CUR_ARG:~0,1!", create_bat)
+        self.assertNotIn("EnableExtensions EnableDelayedExpansion", create_bat)
 
         deploy_bat = (SCRIPTS_DIR / "deploy_hotspot_update.bat").read_text(encoding="utf-8")
         self.assertIn("create_hotspot_update.bat", deploy_bat)
@@ -376,12 +377,27 @@ class UsvCliScriptTests(unittest.TestCase):
             )
             self.assertEqual(res_dup.returncode, 0, res_dup.stdout)
 
+            # Exclamation marks in positional args must be preserved (local delayed expansion only)
+            res_excl = subprocess.run(
+                ["cmd.exe", "/c", str(scripts_dir / "create_hotspot_update.bat"), "jetson@10.42.0.1", "~/dir!1/u.bundle"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            self.assertNotEqual(res_excl.returncode, 0, res_excl.stdout)
+            self.assertIn("Invalid RemoteBundle: '~/dir!1/u.bundle'", res_excl.stdout)
+
             # Option injection / unknown flags must be rejected before calling scp/ssh
             before_calls = called_log.read_text(encoding="utf-8") if called_log.exists() else ""
             for cmd in (
                 ["cmd.exe", "/c", str(scripts_dir / "create_hotspot_update.bat"), "usv", "--allow-dirty"],
                 ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(scripts_dir / "push_hotspot_update.ps1"), "-Target", "-Fevil.cfg"],
                 ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(scripts_dir / "push_hotspot_update.ps1"), "-RemoteBundle", "--allow-dirty"],
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(scripts_dir / "push_hotspot_update.ps1"), "-NoBuild"],
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(scripts_dir / "push_hotspot_update.ps1"), "-NoAutoStash"],
             ):
                 bad = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=20)
                 self.assertNotEqual(bad.returncode, 0, f"{cmd} unexpectedly succeeded: {bad.stdout}")
@@ -456,6 +472,16 @@ class UsvCliScriptTests(unittest.TestCase):
             )
             self.assertNotEqual(deg_res.returncode, 0, deg_res.stdout)
             self.assertIn("runtime health check failed", deg_res.stdout)
+
+            # 4. Non-zero status_usv_all.sh rc or omitted ros_nodes line must fail health check
+            (root / "rel.bundle").write_text("bundle", encoding="utf-8")
+            bad_rc_env = dict(base_env, MOCK_ROS_NODES="ok_without_ros_nodes_token")
+            bad_rc_res = subprocess.run(
+                ["bash", str(remote_sh), "rel.bundle", "false", "true", head_sha],
+                env=bad_rc_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=20,
+            )
+            self.assertNotEqual(bad_rc_res.returncode, 0, bad_rc_res.stdout)
+            self.assertIn("runtime health check failed", bad_rc_res.stdout)
 
 
 if __name__ == "__main__":

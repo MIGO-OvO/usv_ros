@@ -445,6 +445,29 @@ deploy_system test_arg:=value
         self.assertNotEqual(res.returncode, 0, res.stdout)
         self.assertIn("unknown option", res.stdout)
 
+    def test_hotspot_import_rejects_unfinished_merge_and_uses_full_sha_and_flock(self):
+        bundle = self._prepare_hotspot_import()
+        full_before = self._git(self.repo, "rev-parse", "HEAD")
+        git_dir = Path(self._git(self.repo, "rev-parse", "--git-dir"))
+        if not git_dir.is_absolute():
+            git_dir = self.repo / git_dir
+        (git_dir / "MERGE_HEAD").write_text(full_before + "\n", encoding="utf-8")
+        res_merge = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bundle), "--restart"],
+            check=False,
+        )
+        self.assertNotEqual(res_merge.returncode, 0, res_merge.stdout)
+        self.assertIn("unfinished git operation", res_merge.stdout)
+        (git_dir / "MERGE_HEAD").unlink()
+
+        import_text = (SCRIPTS_DIR / "import_hotspot_update.sh").read_text(encoding="utf-8")
+        self.assertIn("BEFORE_HEAD_FULL", import_text)
+        self.assertIn("flock -n 9", import_text)
+        self.assertIn("9>&-", import_text)
+        # Lock must be acquired before git bundle verify and released after start_usv_all.sh
+        self.assertLess(import_text.index("flock -n 9"), import_text.index("git -C \"$PKG_DIR\" bundle verify"))
+        self.assertLess(import_text.index("start_usv_all.sh"), import_text.index("release_lock\n\n    local AFTER_HEAD"))
+
 
 if __name__ == "__main__":
     unittest.main()

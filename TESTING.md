@@ -164,7 +164,7 @@ tail -f ~/usv_ws/.usv_run/logs/boot_check.log
 # 重启上电服务链路
 sudo systemctl restart usv-boot.service
 
-# 停止服务链路：先停 ROS，再停热点
+# 停止服务链路：默认保留船载热点（显式设置 USV_STOP_HOTSPOT=true 后连同热点一起停止）
 sudo systemctl stop usv-boot.service
 
 # 查看生成的 unit 文件

@@ -46,6 +46,9 @@ foreach ($tool in @('git', 'scp')) {
         throw "Required tool '$tool' was not found in PATH."
     }
 }
+if (-not $Deploy -and ($NoBuild -or $NoAutoStash)) {
+    throw '-NoBuild and -NoAutoStash require -Deploy.'
+}
 if ($Deploy -and -not (Get-Command 'ssh' -ErrorAction SilentlyContinue)) {
     throw "Required tool 'ssh' was not found in PATH."
 }
@@ -116,8 +119,11 @@ $SshOpts = @(
     '-o', 'ServerAliveCountMax=3'
 )
 
+$RemoteBundleTmp = "${RemoteBundle}.tmp.${Stamp}_${PID}"
+$UploadTargetPath = if ($Deploy -or (Get-Command 'ssh' -ErrorAction SilentlyContinue)) { $RemoteBundleTmp } else { $RemoteBundle }
+
 Write-Host '[usv-hotspot-update] sending bundle over hotspot...'
-Invoke-NativeAllowStderr { & scp @SshOpts -- $Bundle "${Target}:${RemoteBundle}" }
+Invoke-NativeAllowStderr { & scp @SshOpts -- $Bundle "${Target}:${UploadTargetPath}" }
 if ($LASTEXITCODE -ne 0) {
     Write-Host '[usv-hotspot-update] ERROR: scp failed' -ForegroundColor Red
     Write-Host "Bundle kept at: $Bundle"
@@ -127,6 +133,14 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if (-not $Deploy) {
+    if ($UploadTargetPath -eq $RemoteBundleTmp) {
+        $MoveCmd = "bash -lc 'src=""`$1""; dst=""`$2""; case ""`$src"" in ""~/""*) src=""`$HOME/`${src:2}"" ;; esac; case ""`$dst"" in ""~/""*) dst=""`$HOME/`${dst:2}"" ;; esac; mkdir -p -- ""`$(dirname ""`$dst"")"" && mv -f -- ""`$src"" ""`$dst""' _ '$RemoteBundleTmp' '$RemoteBundle'"
+        Invoke-NativeAllowStderr { & ssh @SshOpts -- $Target $MoveCmd }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[usv-hotspot-update] ERROR: remote bundle finalize failed (exit $LASTEXITCODE)" -ForegroundColor Red
+            exit $LASTEXITCODE
+        }
+    }
     Write-Host ''
     Write-Host '[usv-hotspot-update] bundle uploaded'
     Write-Host "Local bundle : $Bundle"
@@ -148,6 +162,7 @@ RAW_BUNDLE="$1"
 DO_BUILD="$2"
 DO_AUTO_STASH="$3"
 EXPECTED_HEAD="$4"
+STAGE_ARG="${5:-}"
 
 case "$RAW_BUNDLE" in
     "~/"*)
@@ -161,6 +176,21 @@ case "$RAW_BUNDLE" in
         ;;
 esac
 
+STAGE_PATH=""
+if [[ -n "$STAGE_ARG" ]]; then
+    case "$STAGE_ARG" in
+        "~/"*)
+            STAGE_PATH="$HOME/${STAGE_ARG:2}"
+            ;;
+        /*)
+            STAGE_PATH="$STAGE_ARG"
+            ;;
+        *)
+            STAGE_PATH="$HOME/$STAGE_ARG"
+            ;;
+    esac
+fi
+
 WS_DIR="${USV_WS_DIR:-$HOME/usv_ws}"
 PKG_DIR="$WS_DIR/src/usv_ros"
 IMPORT_SH="$PKG_DIR/scripts/import_hotspot_update.sh"
@@ -169,12 +199,20 @@ RUN_DIR="$WS_DIR/.usv_run"
 LOG_DIR="$RUN_DIR/logs"
 mkdir -p "$LOG_DIR"
 
+cleanup_stage_bundle() {
+    if [[ -n "$STAGE_PATH" && -e "$STAGE_PATH" ]]; then
+        rm -f -- "$STAGE_PATH"
+    fi
+}
+
 if [[ ! -f "$IMPORT_SH" ]]; then
+    cleanup_stage_bundle
     echo "[usv-hotspot-deploy] ERROR: missing $IMPORT_SH" >&2
     exit 2
 fi
 
 if command -v tmux >/dev/null 2>&1 && tmux has-session -t usv_deploy 2>/dev/null; then
+    cleanup_stage_bundle
     echo "[usv-hotspot-deploy] ERROR: another deploy is already running in tmux session 'usv_deploy'; check $LOG_DIR/hotspot_deploy_*.log or attach with 'tmux attach -t usv_deploy'" >&2
     exit 1
 fi
@@ -183,14 +221,34 @@ PID_FILE="$RUN_DIR/hotspot_deploy.pid"
 if [[ -f "$PID_FILE" ]]; then
     old_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
     if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+        cleanup_stage_bundle
         echo "[usv-hotspot-deploy] ERROR: another deploy process (pid=$old_pid) is already running; check $LOG_DIR/hotspot_deploy_*.log" >&2
         exit 1
     fi
     rm -f "$PID_FILE"
 fi
 
+if [[ -n "$STAGE_PATH" && -e "$STAGE_PATH" ]]; then
+    mkdir -p -- "$(dirname "$BUNDLE_PATH")"
+    mv -f -- "$STAGE_PATH" "$BUNDLE_PATH"
+fi
+
 if ! grep -Fq -- "core.fileMode=false" "$IMPORT_SH"; then
-    echo "[usv-hotspot-deploy] WARNING: remote import_hotspot_update.sh lacks core.fileMode=false; if permission-bit changes block upgrade, run: git -C \"$PKG_DIR\" checkout -- ." >&2
+    echo "[usv-hotspot-deploy] WARNING: remote import_hotspot_update.sh lacks core.fileMode=false; verifying pre-stop clean/ff-only state before invoking old script" >&2
+    if ! git -C "$PKG_DIR" bundle verify "$BUNDLE_PATH" >/dev/null; then
+        echo "[usv-hotspot-deploy] ERROR: bundle verification failed" >&2
+        exit 1
+    fi
+    old_ref="refs/usv/import-precheck"
+    git -C "$PKG_DIR" fetch "$BUNDLE_PATH" "+HEAD:$old_ref"
+    if ! git -C "$PKG_DIR" merge-base --is-ancestor HEAD "$old_ref"; then
+        echo "[usv-hotspot-deploy] ERROR: bundle is not a fast-forward from current HEAD" >&2
+        exit 1
+    fi
+    if [[ "$DO_AUTO_STASH" != "true" ]] && [[ -n "$(git -C "$PKG_DIR" -c core.fileMode=false status --porcelain --untracked-files=all)" ]]; then
+        echo "[usv-hotspot-deploy] ERROR: local repo has uncommitted changes before legacy import" >&2
+        exit 1
+    fi
 fi
 
 STAMP="$(date -u +%Y%m%d_%H%M%S)_$$"
@@ -212,11 +270,17 @@ fi
 {
     echo '#!/usr/bin/env bash'
     echo 'set +e'
+    printf 'RC_FILE=%q\n' "$RC_FILE"
+    printf 'RC_TMP=%q\n' "$RC_TMP"
+    printf 'PID_FILE=%q\n' "$PID_FILE"
+    echo 'rc=1'
+    echo 'cleanup_runner() { local exit_rc=$?; if [[ ! -f "$RC_FILE" ]]; then printf "%s\n" "${rc:-$exit_rc}" > "$RC_TMP" && mv -f "$RC_TMP" "$RC_FILE"; fi; rm -f "$PID_FILE"; }'
+    echo 'trap cleanup_runner EXIT'
     printf 'cd %q\n' "$WS_DIR"
     printf '%q ' "${IMPORT_CMD[@]}"
     printf '\n'
     echo 'rc=$?'
-    printf 'printf "%%s\\n" "$rc" > %q && mv -f %q %q\n' "$RC_TMP" "$RC_TMP" "$RC_FILE"
+    echo 'printf "%s\n" "$rc" > "$RC_TMP" && mv -f "$RC_TMP" "$RC_FILE"'
     echo 'exit "$rc"'
 } > "$RUNNER_FILE"
 chmod +x "$RUNNER_FILE"
@@ -232,6 +296,7 @@ if command -v tmux >/dev/null 2>&1; then
 else
     echo "[usv-hotspot-deploy] tmux not found; running detached with nohup"
     echo "[usv-hotspot-deploy] if SSH disconnects, reconnect and run: tail -f \"$LOG_FILE\""
+    set +m
     if command -v setsid >/dev/null 2>&1; then
         nohup setsid bash "$RUNNER_FILE" > "$LOG_FILE" 2>&1 </dev/null &
     else
@@ -311,13 +376,16 @@ sleep 2
 STATUS_OK="false"
 STATUS_OUT=""
 for attempt in 1 2 3; do
+    set +e
     STATUS_OUT="$(bash "$STATUS_SH")"
-    if printf '%s\n' "$STATUS_OUT" | grep -Fq "roscore: RUNNING" \
+    status_rc=$?
+    set -e
+    if (( status_rc == 0 )) \
+        && printf '%s\n' "$STATUS_OUT" | grep -Fq "roscore: RUNNING" \
         && printf '%s\n' "$STATUS_OUT" | grep -Fq "mavlink_router: RUNNING" \
         && printf '%s\n' "$STATUS_OUT" | grep -Fq "usv_system: RUNNING" \
         && printf '%s\n' "$STATUS_OUT" | grep -Fq "web_port=listening" \
-        && ! printf '%s\n' "$STATUS_OUT" | grep -Fq "ros_nodes: DEGRADED" \
-        && ! printf '%s\n' "$STATUS_OUT" | grep -Fq "ros_nodes: EMPTY"; then
+        && printf '%s\n' "$STATUS_OUT" | grep -Fq "ros_nodes: ALL_OK"; then
         STATUS_OK="true"
         break
     fi
@@ -329,7 +397,7 @@ for attempt in 1 2 3; do
 done
 printf '%s\n' "$STATUS_OUT"
 if [[ "$STATUS_OK" != "true" ]]; then
-    echo "[usv-hotspot-deploy] ERROR: runtime health check failed after deploy (expected RUNNING core services, web_port=listening, and healthy ros_nodes)" >&2
+    echo "[usv-hotspot-deploy] ERROR: runtime health check failed after deploy (expected status_rc=0, RUNNING core services, web_port=listening, and ros_nodes: ALL_OK)" >&2
     exit 1
 fi
 '@
@@ -342,7 +410,7 @@ $GzipStream.Write($RawBytes, 0, $RawBytes.Length)
 $GzipStream.Dispose()
 $ScriptB64 = [Convert]::ToBase64String($CompressedStream.ToArray())
 $CompressedStream.Dispose()
-$RemoteCmd = "printf '%s' '$ScriptB64' | base64 -d | gzip -dc | bash -s -- '$RemoteBundle' '$BuildFlag' '$AutoStashFlag' '$HeadFull'"
+$RemoteCmd = "printf '%s' '$ScriptB64' | base64 -d | gzip -dc | bash -s -- '$RemoteBundle' '$BuildFlag' '$AutoStashFlag' '$HeadFull' '$RemoteBundleTmp'"
 
 Write-Host '[usv-hotspot-update] running remote import/build/restart on Jetson...'
 Invoke-NativeAllowStderr { & ssh @SshOpts -- $Target $RemoteCmd }
