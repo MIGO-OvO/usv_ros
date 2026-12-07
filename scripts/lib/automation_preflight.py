@@ -329,7 +329,7 @@ class AutomationPreflight:
                     return int(float(part.split('=', 1)[1])) == int(speed)
                 except ValueError:
                     return False
-        return True
+        return False
 
     def run(self, motors, zeros, policy, precision, injection):
         # Ordered firmware text processing drains previous command replies.

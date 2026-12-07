@@ -8,13 +8,20 @@ import threading
 import time
 import unittest
 import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts.lib.automation_preflight import AutomationPreflight
 from scripts.lib.sample_recording.models import normalize_raw_frame
 from scripts.lib.sample_recording.storage import SampleRecordingStorage
-from scripts.web_config_server import FLASK_AVAILABLE, MissionDataManager, String as WebString, WebConfigServer
+from scripts.web_config_server import (
+    FLASK_AVAILABLE,
+    MissionDataManager,
+    String as WebString,
+    WebConfigServer,
+    normalize_mapping_profile_config,
+)
 from test_hardware_runtime_sync import _load_script
 from test_mavlink_command_compat import _load_script as _load_compat_script
 from measurement_fixtures import prepare_measurement
@@ -115,7 +122,12 @@ class MissionContinuousInjectionTests(unittest.TestCase):
         trig._mission_injection_session_id = None
         trig._mission_injection_source = None
         trig._mission_injection_halted = False
+        trig._mission_injection_in_flight = False
+        trig._mission_injection_epoch = 0
+        trig._mission_injection_retry_after = 0.0
+        trig._mission_injection_backoff_s = 2.0
         trig._auto_mission_completed = False
+        trig._survey_started_in_auto = False
         trig._mission_waypoints = []
         trig._mission_waypoints_sig = None
         trig.is_sampling = False
@@ -343,8 +355,11 @@ class MissionContinuousInjectionTests(unittest.TestCase):
         self.assertEqual(published[0]['action'], 'mission_complete')
 
     def test_31011_halts_auto_mission_injection_and_duplicate_waypoints_do_not_restart(self):
-        _, pump, _, trig, sent, _ = self._build_pump_and_trigger()
-        wp_msg = SimpleNamespace(waypoints=[SimpleNamespace(command=16, x_lat=30.1, y_long=120.2, param1=0)])
+        _, pump, trig_mod, trig, sent, _ = self._build_pump_and_trigger()
+        self.assertFalse(hasattr(trig_mod.MAVLinkTriggerNode, '_statustext_cb'))
+        home_wp = SimpleNamespace(command=16, x_lat=30.0, y_long=120.0, param1=0)
+        mission_wp1 = SimpleNamespace(command=16, x_lat=30.1, y_long=120.2, param1=0)
+        wp_msg = SimpleNamespace(waypoints=[home_wp, mission_wp1])
 
         trig._waypoints_cb(wp_msg)
         trig._state_cb(SimpleNamespace(connected=True, armed=True, mode='AUTO'))
@@ -362,25 +377,29 @@ class MissionContinuousInjectionTests(unittest.TestCase):
         self.assertFalse(pump.inject_pump_enabled)
         self.assertIn('STOPALL', sent)
 
-        # 1 Hz MAVROS state tick + identical WaypointList echo MUST NOT restart halted injection
+        # 1 Hz MAVROS state tick + identical WaypointList echo + Home-only update MUST NOT restart halted injection
         trig._state_cb(SimpleNamespace(connected=True, armed=True, mode='AUTO'))
         trig._waypoints_cb(wp_msg)
+        home_moved_wp = SimpleNamespace(command=16, x_lat=30.05, y_long=120.05, param1=0)
+        trig._waypoints_cb(SimpleNamespace(waypoints=[home_moved_wp, mission_wp1]))
         time.sleep(0.05)
         self.assertIsNone(trig._mission_injection_session_id)
         self.assertFalse(pump.inject_pump_enabled)
 
-        # Verify USVE1 spoofed statustext does not trigger mission_complete either
-        trig._statustext_cb(SimpleNamespace(text='USVE1: mission complete'))
-        self.assertFalse(trig._auto_mission_completed)
+        # First WaypointList after halt (when prev_sig is None) only seeds baseline without clearing halt
+        trig._mission_waypoints_sig = None
+        trig._waypoints_cb(SimpleNamespace(waypoints=[home_moved_wp, mission_wp1]))
+        self.assertTrue(trig._mission_injection_halted)
 
         # Identical WaypointList after _auto_mission_completed stays completed until mission changes or exit AUTO
         trig._auto_mission_completed = True
-        trig._waypoints_cb(wp_msg)
+        trig._waypoints_cb(SimpleNamespace(waypoints=[home_moved_wp, mission_wp1]))
         self.assertTrue(trig._auto_mission_completed)
         self.assertTrue(trig._mission_injection_halted)
 
-        # Changing mission waypoints resets both flags and allows restart in AUTO + armed
-        new_wp_msg = SimpleNamespace(waypoints=[SimpleNamespace(command=16, x_lat=30.2, y_long=120.3, param1=0)])
+        # Changing mission waypoints[1:] resets both flags and allows restart in AUTO + armed
+        mission_wp2 = SimpleNamespace(command=16, x_lat=30.2, y_long=120.3, param1=0)
+        new_wp_msg = SimpleNamespace(waypoints=[home_moved_wp, mission_wp2])
         trig._waypoints_cb(new_wp_msg)
         deadline = time.monotonic() + 1.0
         while not (trig._mission_injection_session_id and pump.inject_pump_enabled) and time.monotonic() < deadline:
@@ -415,16 +434,16 @@ class MissionContinuousInjectionTests(unittest.TestCase):
             'steps': [{'X': {'enable': 'E'}, 'Y': {'enable': 'D'}}],
             'loop_count': 1,
             'pid_mode': False,
-            'injection_pump_policy': {'enabled': True, 'speed': 50},
+            'injection_pump_policy': {'mode': 'automation', 'speed': 50},
         })
         if pump._preflight_thread and pump._preflight_thread.is_alive():
             pump._preflight_thread.join(1.0)
         self.assertTrue(ok, msg)
         self.assertFalse(pump.inject_pump_enabled)
 
-        # Clear manual override by restarting session, then test 5s injection heartbeat timeout -> PUMP:OFF
-        pump.sampling_context = {}
+        # Finish active attempt cleanly (releasing attempt lease via scoped cleanup) then test 5s injection heartbeat timeout -> PUMP:OFF
         pump.automation_engine.is_running = lambda: False
+        pump._execute_control_action('automation_cleanup', {'attempt_id': 'wp-manual-ov'})
         pump._controller_fault = None
         trig._stop_mission_injection_session(reason='reset')
         trig._start_mission_injection_session(source='auto_mission')
@@ -483,7 +502,7 @@ class MissionContinuousInjectionTests(unittest.TestCase):
                 'steps': [{'X': {'enable': 'E'}, 'Y': {'enable': 'D'}}],
                 'loop_count': 0,
                 'pid_mode': False,
-                'injection_pump_policy': {'enabled': False, 'speed': 60, 'stop_on_finish': False},
+                'injection_pump_policy': {'mode': 'manual', 'speed': 60, 'stop_on_finish': False},
             })
             self.assertTrue(ok, msg)
             if pump._preflight_thread and pump._preflight_thread.is_alive():
@@ -503,6 +522,12 @@ class MissionContinuousInjectionTests(unittest.TestCase):
             'continuous_survey': True,
             'started': True,
         }
+        trig._automation_status_cb(_ros_str(json.dumps({
+            'running': True,
+            'preflight_phase': 'complete',
+            'status': 'running',
+            'sampling_context': {'attempt_id': 'survey-31015-1', 'source': 'survey'},
+        })))
 
         sent.clear()
         self.assertTrue(trig._stop_survey(reason='survey_stop'))
@@ -590,7 +615,7 @@ class MissionContinuousInjectionTests(unittest.TestCase):
                 'steps': [{'X': {'enable': 'E'}, 'Y': {'enable': 'D'}}],
                 'loop_count': 0,
                 'pid_mode': False,
-                'injection_pump_policy': {'enabled': False, 'speed': 60, 'stop_on_finish': False},
+                'injection_pump_policy': {'mode': 'manual', 'speed': 60, 'stop_on_finish': False},
             })
             self.assertTrue(ok, msg)
             if pump._preflight_thread and pump._preflight_thread.is_alive():
@@ -610,6 +635,12 @@ class MissionContinuousInjectionTests(unittest.TestCase):
             'continuous_survey': True,
             'started': True,
         }
+        trig._automation_status_cb(_ros_str(json.dumps({
+            'running': True,
+            'preflight_phase': 'complete',
+            'status': 'running',
+            'sampling_context': {'attempt_id': 'survey-auto-end', 'source': 'survey'},
+        })))
 
         sent.clear()
         trig._handle_auto_mission_complete()
@@ -680,7 +711,223 @@ class MissionContinuousInjectionTests(unittest.TestCase):
             'loop_index': 3,
         })
         self.assertEqual(frame['loop_index'], 3)
-        self.assertEqual(frame['received_at_ms'], 100000.0)
+        self.assertEqual(frame['received_at_ms'], 100000)
+        self.assertIsInstance(frame['received_at_ms'], int)
+
+    def test_b99_01_preserve_injection_releases_attempt_lease_without_false_owner_lost(self):
+        _, pump, _, trig, sent, _ = self._build_pump_and_trigger()
+        trig._state_cb(SimpleNamespace(connected=True, armed=True, mode='AUTO'))
+        self._wait_injection_started(trig, pump)
+        session_id = trig._mission_injection_session_id
+        self.assertTrue(pump.inject_pump_enabled)
+
+        prepare_measurement(pump)
+        running_flag = [True]
+        pump.automation_engine.is_running = lambda: running_flag[0]
+        pump.automation_engine.stop = lambda: (running_flag.__setitem__(0, False) or pump.send_command('PIDSTOP') or pump.send_command('XDFV0J0YDFV0J0ZDFV0J0ADFV0J0') or True)
+        trig.is_sampling = True
+        ctx = {
+            'source': 'fcu', 'waypoint_seq': 1, 'attempt_id': 'wp-lease',
+            'injection_session_id': session_id, 'started': True,
+        }
+        trig.current_sampling_context = ctx
+        pump.sampling_context = dict(ctx)
+        pump._attempt_lease_active = True
+        trig._handle_completion(True, 'finished', expected_context=ctx)
+
+        self.assertFalse(pump._attempt_lease_active)
+        self.assertEqual(pump.sampling_context.get('attempt_id'), 'wp-lease')
+        # Simulate stale old attempt heartbeat (>5s) while mission injection session keeps renewing.
+        pump._owner_last_seen = time.monotonic() - 10.0
+        pump._owner_heartbeat_cb(_ros_str(json.dumps({
+            'injection_session_id': session_id,
+            'timestamp': time.time(),
+        })))
+        sent.clear()
+        pump._check_sampling_owner()
+        self.assertIsNone(pump._controller_fault)
+        self.assertTrue(pump.inject_pump_enabled)
+        self.assertNotIn('PUMP:OFF', sent)
+
+    def test_b99_02_start_backoff_and_compensating_stop_when_halted_in_flight(self):
+        _, pump, _, trig, _, _ = self._build_pump_and_trigger()
+        calls = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        def scripted_call(action, payload=None):
+            calls.append((action, dict(payload or {})))
+            if action == 'mission_injection_start' and len(calls) == 1:
+                return False, {}
+            ok, _, res = pump._execute_control_action(action, payload or {})
+            if action == 'mission_injection_start':
+                entered.set()
+                release.wait(2.0)
+            return ok, res
+
+        trig._call_control_transaction = scripted_call
+        trig.mavros_state = SimpleNamespace(connected=True, armed=True, mode='AUTO')
+        # Failed attempt sets backoff so repeated 1 Hz ticks do not spawn start storms.
+        self.assertFalse(trig._start_mission_injection_session(source='auto_mission'))
+        self.assertGreater(trig._mission_injection_retry_after, time.monotonic())
+        before_count = len(calls)
+        trig._state_cb(SimpleNamespace(connected=True, armed=True, mode='AUTO'))
+        time.sleep(0.05)
+        self.assertEqual(len(calls), before_count)
+
+        # Reset backoff and halt (31011) while start RPC is in flight -> compensating stop runs.
+        trig._mission_injection_retry_after = 0.0
+        trig._state_cb(SimpleNamespace(connected=True, armed=True, mode='AUTO'))
+        self.assertTrue(entered.wait(1.0))
+        trig._stop_sampling_sequence(expected_context=None, request_hold=False)
+        release.set()
+        deadline = time.monotonic() + 1.5
+        while (trig._mission_injection_in_flight or pump.inject_pump_enabled) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIn('mission_injection_stop', [c[0] for c in calls])
+        self.assertFalse(pump.inject_pump_enabled)
+        self.assertIsNone(trig._mission_injection_session_id)
+
+    def test_b99_03_b99_04_deferred_stop_calibration_isolation_and_exit_auto_stops_survey(self):
+        _, pump, _, trig, sent, fake_serial = self._build_pump_and_trigger()
+        trig._state_cb(SimpleNamespace(connected=True, armed=True, mode='AUTO'))
+        self._wait_injection_started(trig, pump)
+        session_id = trig._mission_injection_session_id
+
+        # B-99-03a: mission_injection_stop during active automation defers stop & upgrades cleanup to STOPALL + PUMP:OFF.
+        running_flag = [True]
+        pump.automation_engine.is_running = lambda: running_flag[0]
+        pump.automation_engine.stop = lambda: (running_flag.__setitem__(0, False) or True)
+        ok, msg, _ = pump._execute_control_action('mission_injection_stop', {'session_id': session_id})
+        self.assertTrue(ok, msg)
+        self.assertTrue(pump._pending_injection_stop)
+        self.assertTrue(pump.inject_pump_enabled)
+        sent.clear()
+        running_flag[0] = False
+        pump._on_automation_status('finished')
+        self.assertFalse(pump._pending_injection_stop)
+        self.assertIn('STOPALL', sent)
+        self.assertIn('PUMP:OFF', sent)
+        self.assertFalse(pump.inject_pump_enabled)
+
+        # B-99-04: _confirm_injection_pump_stopped during active calibration must NOT abort calibration or set _action_cancel.
+        trig._stop_mission_injection_session(reason='reset')
+        trig.mavros_state = SimpleNamespace(connected=True, armed=True, mode='AUTO')
+        trig._mission_injection_retry_after = 0.0
+        self.assertTrue(trig._start_mission_injection_session(source='auto_mission'))
+        self.assertTrue(pump.inject_pump_enabled)
+        token = pump._action_cancel
+        pump._calibration = {'active': True, 'attempt_id': 'cal-1'}
+        sent.clear()
+        ok, msg, _ = pump._execute_control_action('mission_injection_stop', {'session_id': trig._mission_injection_session_id})
+        self.assertTrue(ok, msg)
+        self.assertIn('PUMP:OFF', sent)
+        self.assertNotIn('STOPALL', sent)
+        self.assertFalse(token.is_set())
+        self.assertFalse(pump._stop_requested)
+        self.assertTrue(pump._calibration['active'])
+        self.assertFalse(fake_serial.pump_enabled)
+        pump._calibration = {'active': False}
+
+        # B-99-03b: leaving AUTO stops BOTH AUTO-started survey and mission injection serially.
+        trig._stop_mission_injection_session(reason='reset')
+        trig.mavros_state = SimpleNamespace(connected=True, armed=True, mode='AUTO')
+        trig._mission_injection_retry_after = 0.0
+        self.assertTrue(trig._start_mission_injection_session(source='auto_mission'))
+        self.assertTrue(pump.inject_pump_enabled)
+        trig._survey_active = True
+        trig._survey_started_in_auto = True
+        trig._survey_generation = 'gen-leave-auto'
+        trig.is_sampling = True
+        trig.current_sampling_context = {
+            'source': 'survey', 'attempt_id': 'surv-leave', 'started': True,
+            'measurement_started': True, 'timestamp_start': time.time(),
+        }
+        trig._state_cb(SimpleNamespace(connected=True, armed=True, mode='HOLD'))
+        deadline = time.monotonic() + 1.5
+        while (trig._survey_active or trig._mission_injection_session_id is not None or pump.inject_pump_enabled) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(trig._survey_active)
+        self.assertIsNone(trig._mission_injection_session_id)
+        self.assertFalse(pump.inject_pump_enabled)
+
+    def test_b99_06_preflight_cancel_before_measurement_started_is_cancelled(self):
+        _, _, _, trig, _, _ = self._build_pump_and_trigger()
+        trig.mavros_state = SimpleNamespace(connected=True, armed=True, mode='AUTO')
+        for stop_fn, stop_reason in (
+            (lambda: trig._stop_survey(reason='survey_stop'), 'survey_stop'),
+            (lambda: trig._stop_survey(reason='mission_complete'), 'mission_complete'),
+        ):
+            trig._survey_active = True
+            trig._survey_started_in_auto = True
+            trig._survey_generation = 'gen-preflight-' + stop_reason
+            trig.is_sampling = True
+            trig.current_sampling_context = {
+                'source': 'survey',
+                'attempt_id': 'attempt-' + stop_reason,
+                'record_id': 'rec-' + stop_reason,
+                'timestamp_start': time.time(),
+                'continuous_survey': True,
+                'started': True,
+                'measurement_started': False,
+            }
+            self.assertTrue(stop_fn())
+            self.assertEqual(trig._sampling_results[-1]['outcome'], 'cancelled')
+
+    def test_m99_01_02_03_and_b99_09_contracts(self):
+        # M-99-02: PUMP:STATUS without SPD= must return False.
+        self.assertFalse(AutomationPreflight._pump_status_matches('PUMP_STATUS:ON', 60))
+        self.assertTrue(AutomationPreflight._pump_status_matches('PUMP_STATUS:ON,SPD=60', 60))
+
+        # B-99-09: mapping profile and launch expose survey_continuous_mode.
+        profile = normalize_mapping_profile_config({'survey_continuous_mode': False})
+        self.assertFalse(profile['survey_continuous_mode'])
+        launch_text = (Path(__file__).resolve().parents[1] / 'launch' / 'usv_bringup.launch').read_text(encoding='utf-8')
+        self.assertIn('survey_continuous_mode', launch_text)
+
+        # M-99-01: injection_off during active automation must not resurrect a concurrently cleared session.
+        _, pump, _, trig, _, _ = self._build_pump_and_trigger()
+        trig._state_cb(SimpleNamespace(connected=True, armed=True, mode='AUTO'))
+        self._wait_injection_started(trig, pump)
+        running_flag = [True]
+        pump.automation_engine.is_running = lambda: running_flag[0]
+        pump._mission_injection_session_gen += 1
+
+        def stop_and_bump_gen():
+            running_flag[0] = False
+            pump._clear_mission_injection_session_locked()
+            pump._mission_injection_session_gen += 1
+            return pump_mod.TriggerResponse(success=True, message='stopped')
+
+        pump_mod = __import__(pump.__class__.__module__)
+        with patch.object(pump, '_auto_stop_callback', side_effect=lambda req, **kw: stop_and_bump_gen()):
+            ok, _, _ = pump._execute_control_action('injection_off', {})
+        self.assertTrue(ok)
+        self.assertIsNone(pump._mission_injection_session)
+
+        # M-99-03: bridge MISSION_CURRENT (state=5 complete -> state=3/seq rewind restart -> clears _auto_mission_completed).
+        bridge_mod = _load_compat_script('mission_inj_bridge_mc', 'scripts/usv_mavlink_router_bridge.py')
+        bridge = bridge_mod.USVMavlinkRouterBridge.__new__(bridge_mod.USVMavlinkRouterBridge)
+        bridge._sys_id = 1
+        bridge._lock = threading.Lock()
+        bridge._diag_pub_errors = 0
+        published = []
+        bridge._fcu_sampling_pub = SimpleNamespace(publish=lambda msg: published.append(json.loads(msg.data)))
+        mc_complete = SimpleNamespace(
+            get_type=lambda: 'MISSION_CURRENT', get_srcSystem=lambda: 1, get_srcComponent=lambda: 1,
+            mission_state=5, seq=3,
+        )
+        mc_restart = SimpleNamespace(
+            get_type=lambda: 'MISSION_CURRENT', get_srcSystem=lambda: 1, get_srcComponent=lambda: 1,
+            mission_state=3, seq=0,
+        )
+        queue = [mc_complete, mc_restart, None]
+        bridge._conn = SimpleNamespace(recv_match=lambda blocking=False: queue.pop(0) if queue else None)
+        bridge._receive_mavlink_messages()
+        self.assertEqual([e['action'] for e in published], ['mission_complete', 'mission_restarted'])
+        trig._auto_mission_completed = True
+        trig._fcu_sampling_cb(_ros_str(json.dumps(published[1])))
+        self.assertFalse(trig._auto_mission_completed)
 
 
 @unittest.skipUnless(FLASK_AVAILABLE, "Flask is not installed")
@@ -756,6 +1003,74 @@ class UnderwayPrerollTrackAndArchiveTests(unittest.TestCase):
                 self.assertIn(root + '/raw.csv', names)
                 self.assertIn(root + '/track.csv', names)
                 self.assertIn(root + '/raw/gnss_track.jsonl', names)
+
+    def test_b99_07_08_m99_05_06_ntp_jump_track_fallback_invalid_gps_and_lab_real(self):
+        # B-99-07 + N-99-01: backward NTP wall-clock jump keeps integer monotonic received_at_ms across raw & track.
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = SampleRecordingStorage(tmp)
+            try:
+                win_dict = storage.start_window({'mission_id': 'm-ntp'}, {'sample_id': 'w-1'})
+                storage.append_raw_frame(win_dict, {
+                    'received_at': 1000.0, 'monotonic_ms': 10_000.0, 'voltage': 1.1, 'valid': True, 'loop_index': 1,
+                })
+                # Simulated -200s NTP step backward while monotonic_ms moved +2500ms forward.
+                storage.append_track_point('m-ntp', {
+                    'received_at': 800.0, 'monotonic_ms': 12_500.0,
+                    'wgs84_lat': 30.1, 'wgs84_lng': 120.2, 'valid': True, 'position_source': 'real',
+                })
+                raw_row = next(storage.iter_raw_frames('m-ntp', 'w-1'))
+                track_row = next(storage.iter_track_points('m-ntp'))
+                self.assertIsInstance(raw_row['received_at_ms'], int)
+                self.assertIsInstance(track_row['received_at_ms'], int)
+                self.assertEqual(track_row['received_at_ms'] - raw_row['received_at_ms'], 2500)
+            finally:
+                storage.close()
+
+        # B-99-07 + B-99-08 + M-99-07 + M-99-05 + M-99-06 via WebConfigServer
+        with tempfile.TemporaryDirectory() as tmp:
+            server = WebConfigServer(standalone=True)
+            server.data_manager = MissionDataManager(tmp)
+            server.sample_storage = SampleRecordingStorage(tmp)
+            try:
+                # M-99-07: out-of-range coordinates invalidate track point record.
+                oob = server._normalize_track_point_record({'wgs84_lat': 95.0, 'wgs84_lng': 120.0, 'received_at': 100.0})
+                self.assertFalse(oob['valid'])
+                self.assertIsNone(oob['wgs84_lat'])
+
+                # M-99-05: _gps_cb with status=-1 records gps_lost without touching live_track_points.
+                from gps_fixtures import gps_evidence, gps_message
+                server._gps_evidence = gps_evidence()
+                clock = SimpleNamespace(Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=time.time)))
+                with patch('scripts.web_config_server.rospy', clock):
+                    server._gps_cb(gps_message(lat=30.123, lon=120.456, status=0))
+                    live_before = len(server.live_track_points)
+                    server._trigger_status_cb(_ros_str('sampling_started'))
+                    mid = server.data_manager.current_mission_data['mission_id']
+                    server._gps_cb(gps_message(lat=30.123, lon=120.456, status=-1))
+                self.assertEqual(len(server.live_track_points), live_before)
+                pts = list(server.sample_storage.iter_track_points(mid))
+                self.assertTrue(any(p.get('valid') is False and p.get('position_source') == 'gps_lost' for p in pts))
+
+                # M-99-06: lab_real ignores _lab_sim_status_cb position overwrite.
+                pos_before = dict(server.current_position)
+                with patch.object(server, '_current_lab_config', return_value={'enabled': True, 'position_source': 'real'}):
+                    server._lab_sim_status_cb(_ros_str(json.dumps({
+                        'running': True, 'lat': 10.0, 'lng': 20.0, 'timestamp': time.time(),
+                    })))
+                self.assertEqual(server.current_position['wgs84']['lat'], pos_before['wgs84']['lat'])
+                server._trigger_status_cb(_ros_str('sampling_stopped'))
+
+                # B-99-08: _iter_mission_track_csv_chunks falls back to mission['track_points'] when jsonl absent.
+                mission_fb = {
+                    'mission_id': 'm-fallback',
+                    'track_points': [{'wgs84': {'lat': 30.2, 'lng': 120.3}, 'received_at': 123.0, 'received_at_ms': 123000}],
+                }
+                csv_text = ''.join(server._iter_mission_track_csv_chunks(mission_fb))
+                rows = list(csv.DictReader(io.StringIO(csv_text)))
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]['received_at_ms'], '123000')
+            finally:
+                server.sample_storage.close()
 
 
 if __name__ == '__main__':

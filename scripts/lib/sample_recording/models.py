@@ -36,17 +36,17 @@ def coerce_received_at_ms(
     received_at_ms: object,
     received_at: object = None,
     min_ms: Optional[float] = None,
-) -> Optional[float]:
+) -> Optional[int]:
     ms = _finite_float(received_at_ms)
     if ms is None:
         sec = _finite_float(received_at)
         if sec is not None:
-            ms = round(float(sec) * 1000.0, 3)
+            ms = float(sec) * 1000.0
     if ms is None:
         return None
     if min_ms is not None and ms < min_ms:
-        ms = min_ms
-    return float(ms)
+        ms = float(min_ms)
+    return int(round(ms))
 
 
 def _trim(value: object, limit: int) -> Optional[str]:

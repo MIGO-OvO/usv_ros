@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timezone
 from typing import Mapping, Optional
 
-from .models import coerce_received_at_ms, make_window, normalize_gps_payload, normalize_manual_result, safe_id
+from .models import _finite_float, coerce_received_at_ms, make_window, normalize_gps_payload, normalize_manual_result, safe_id
 from .summary import SpectrometerSummaryBuilder
 from .downsampling import MinMaxSeries
 
@@ -23,7 +23,33 @@ class SampleRecordingStorage(object):
         self._raw_file_handles = {}
         self._last_raw_received_ms = {}
         self._last_track_received_ms = {}
+        self._mission_clock_offset_ms = {}
         self._write_lock = threading.RLock()
+
+    def _resolve_mission_timestamp_ms(
+        self,
+        mission_key: str,
+        payload: Mapping[str, object],
+        min_ms: Optional[float] = None,
+    ) -> Optional[int]:
+        mono_ms = _finite_float(payload.get("monotonic_ms"))
+        if mono_ms is not None:
+            offset = self._mission_clock_offset_ms.get(mission_key)
+            if offset is None:
+                wall_ms = coerce_received_at_ms(payload.get("received_at_ms"), payload.get("received_at"))
+                if wall_ms is None:
+                    wall_ms = int(round(time.time() * 1000.0))
+                offset = float(wall_ms) - mono_ms
+                self._mission_clock_offset_ms[mission_key] = offset
+            anchored = int(round(offset + mono_ms))
+            if min_ms is not None and anchored < min_ms:
+                anchored = int(round(min_ms))
+            return anchored
+        return coerce_received_at_ms(
+            payload.get("received_at_ms"),
+            payload.get("received_at"),
+            min_ms=min_ms,
+        )
 
     def close(self) -> None:
         """Flush and close any still-open raw files (primarily for orderly service shutdown)."""
@@ -41,6 +67,9 @@ class SampleRecordingStorage(object):
                         pass
                     self._last_fsync_at.pop(path, None)
             self._raw_file_handles.clear()
+            self._last_raw_received_ms.clear()
+            self._last_track_received_ms.clear()
+            self._mission_clock_offset_ms.clear()
 
     def __del__(self):
         try:
@@ -127,14 +156,15 @@ class SampleRecordingStorage(object):
         path = self._raw_abspath(str(raw_file))
         frame_data = dict(frame)
         with self._write_lock:
-            raw_ms = coerce_received_at_ms(
-                frame_data.get("received_at_ms"),
-                frame_data.get("received_at"),
+            mission_key = str(window.get("mission_id") or "")
+            raw_ms = self._resolve_mission_timestamp_ms(
+                mission_key,
+                frame_data,
                 min_ms=self._last_raw_received_ms.get(sample_id),
             )
             if raw_ms is not None:
                 self._last_raw_received_ms[sample_id] = raw_ms
-                frame_data["received_at_ms"] = int(round(raw_ms))
+                frame_data["received_at_ms"] = int(raw_ms)
             file_obj = self._open_raw_file(path)
             file_obj.write(json.dumps(frame_data, ensure_ascii=False, separators=(",", ":")) + "\n")
             # 让进行中的窗口也能被读取；持久化屏障仍按间隔执行，避免每帧 fsync。
@@ -259,14 +289,14 @@ class SampleRecordingStorage(object):
             last_ms = self._last_track_received_ms.get(mission_key)
             for point in points:
                 point_data = dict(point)
-                clamped_ms = coerce_received_at_ms(
-                    point_data.get("received_at_ms"),
-                    point_data.get("received_at"),
+                clamped_ms = self._resolve_mission_timestamp_ms(
+                    mission_key,
+                    point_data,
                     min_ms=last_ms,
                 )
                 if clamped_ms is not None:
                     last_ms = clamped_ms
-                    point_data["received_at_ms"] = clamped_ms
+                    point_data["received_at_ms"] = int(clamped_ms)
                 file_obj.write(json.dumps(point_data, ensure_ascii=False, separators=(",", ":")) + "\n")
             if last_ms is not None:
                 self._last_track_received_ms[mission_key] = last_ms
@@ -281,7 +311,11 @@ class SampleRecordingStorage(object):
         self.append_track_points(mission_id, [point])
 
     def sync_track_file(self, mission_id: object) -> None:
-        self._force_sync_raw_file(self._track_relpath(mission_id))
+        mission_key = str(mission_id)
+        with self._write_lock:
+            self._force_sync_raw_file(self._track_relpath(mission_id))
+            self._last_track_received_ms.pop(mission_key, None)
+            self._mission_clock_offset_ms.pop(mission_key, None)
 
     def iter_track_points(self, mission_id: object):
         path = self.track_abspath(mission_id)

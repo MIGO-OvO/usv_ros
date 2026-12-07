@@ -53,10 +53,9 @@ from std_msgs.msg import String, Float32MultiArray
 from std_srvs.srv import Trigger, TriggerResponse
 from mavros_msgs.msg import State, WaypointReached, Mavlink
 try:
-    from mavros_msgs.msg import WaypointList, StatusText
+    from mavros_msgs.msg import WaypointList
 except ImportError:
     WaypointList = None
-    StatusText = None
 from mavros_msgs.srv import SetMode, SetModeRequest
 from scripts.lib.lab_sim.coordinates import Coordinate
 from scripts.lib.sample_recording.record import (
@@ -113,6 +112,7 @@ SURVEY_GATE_DEFAULTS = {
     "survey_max_speed_mps": 0.0,
     "survey_require_valid_spectrometer": False,
     "survey_max_position_age_s": 2.0,
+    "survey_continuous_mode": True,
 }
 
 
@@ -218,6 +218,10 @@ class MAVLinkTriggerNode(object):
                 rospy.get_param('~survey_max_position_age_s', SURVEY_GATE_DEFAULTS["survey_max_position_age_s"]),
                 SURVEY_GATE_DEFAULTS["survey_max_position_age_s"],
             )),
+            "survey_continuous_mode": _bool_or_default(
+                rospy.get_param('~survey_continuous_mode', SURVEY_GATE_DEFAULTS["survey_continuous_mode"]),
+                SURVEY_GATE_DEFAULTS["survey_continuous_mode"],
+            ),
         }
 
         # 状态
@@ -272,12 +276,17 @@ class MAVLinkTriggerNode(object):
         self._survey_thread = None
         self._survey_owner_attempt_id = None
         self._survey_generation = None
+        self._survey_started_in_auto = False
 
         # 任务级进样泵常开会话
         self._mission_injection_session_id = None
         self._mission_injection_source = None
         self._auto_mission_completed = False
         self._mission_injection_halted = False
+        self._mission_injection_in_flight = False
+        self._mission_injection_epoch = 0
+        self._mission_injection_retry_after = 0.0
+        self._mission_injection_backoff_s = 2.0
         self._mission_injection_lock = threading.Lock()
         self._mission_waypoints = []
         self._mission_waypoints_sig = None
@@ -321,10 +330,6 @@ class MAVLinkTriggerNode(object):
             rospy.Subscriber('/mavros/mission/waypoints', WaypointList, self._waypoints_cb, queue_size=5)
             if WaypointList is not None else None
         )
-        self.statustext_sub = (
-            rospy.Subscriber('/mavros/statustext/recv', StatusText, self._statustext_cb, queue_size=10)
-            if StatusText is not None else None
-        )
 
         rospy.loginfo("MAVLink Trigger Node initialized")
         rospy.loginfo("  Auto trigger on waypoint: %s", self.auto_trigger_on_waypoint)
@@ -347,20 +352,42 @@ class MAVLinkTriggerNode(object):
             context = self.current_sampling_context
             cancel = (self.is_sampling and (context or {}).get('source') == 'fcu'
                       and not context.get('cancel_reason')
-                      and (not msg.connected or msg.mode != 'AUTO'))
+                      and (not connected or not armed or mode != 'AUTO'))
             if cancel:
                 # Claim cancellation before a queued terminal callback can win.
-                context['cancel_reason'] = 'fcu_disconnected' if not msg.connected else 'fcu_mode_changed'
+                context['cancel_reason'] = (
+                    'fcu_disconnected' if not connected else ('fcu_disarmed' if not armed else 'fcu_mode_changed')
+                )
                 context.setdefault('terminal_reason', context['cancel_reason'])
+            stop_auto_survey = bool(
+                self._survey_active and getattr(self, '_survey_started_in_auto', False)
+                and (not connected or not armed or mode != 'AUTO')
+            )
         if cancel:
             # A cancelled/failed FCU script must not leave the detector running.
             threading.Thread(target=self._stop_sampling_sequence, kwargs={
-                'expected_context': context, 'request_hold': not msg.connected,
+                'expected_context': context, 'request_hold': not connected,
             }, daemon=True).start()
-        self._sync_auto_mission_injection(connected, armed, mode)
+        if stop_auto_survey:
+            def _stop_auto_survey_and_injection():
+                self._stop_survey(reason='auto_inactive')
+                self._stop_mission_injection_session(reason='auto_inactive', expected_source='auto_mission')
+            threading.Thread(target=_stop_auto_survey_and_injection, daemon=True).start()
+        self._sync_auto_mission_injection(connected, armed, mode, skip_stop=stop_auto_survey)
+
+    def _mavros_state_snapshot(self):
+        state = getattr(self, 'mavros_state', None)
+        return (
+            bool(getattr(state, 'connected', False)),
+            bool(getattr(state, 'armed', False)),
+            str(getattr(state, 'mode', '') or '').upper(),
+        )
 
     @staticmethod
     def _waypoints_signature(waypoints):
+        mission_items = list(waypoints or [])[1:]
+        if not mission_items:
+            return None
         return tuple(
             (
                 getattr(wp, 'command', None),
@@ -369,7 +396,7 @@ class MAVLinkTriggerNode(object):
                 round(float(getattr(wp, 'y_long', 0.0) or 0.0), 7),
                 round(float(getattr(wp, 'param1', 0.0) or 0.0), 3),
             )
-            for wp in waypoints
+            for wp in mission_items
         )
 
     def _ensure_mission_injection_lock(self):
@@ -381,69 +408,67 @@ class MAVLinkTriggerNode(object):
 
     def _waypoints_cb(self, msg):
         waypoints = list(getattr(msg, 'waypoints', []) or [])
-        self._mission_waypoints = waypoints
         sig = self._waypoints_signature(waypoints) if waypoints else None
-        changed = bool(sig is not None and sig != getattr(self, '_mission_waypoints_sig', None))
-        if sig is not None:
-            self._mission_waypoints_sig = sig
-        if changed:
-            with self._ensure_mission_injection_lock():
+        with self._ensure_mission_injection_lock():
+            self._mission_waypoints = waypoints
+            prev_sig = getattr(self, '_mission_waypoints_sig', None)
+            changed = bool(sig is not None and prev_sig is not None and sig != prev_sig)
+            if sig is not None:
+                self._mission_waypoints_sig = sig
+            if changed:
                 self._auto_mission_completed = False
                 self._mission_injection_halted = False
+                self._mission_injection_retry_after = 0.0
+                self._mission_injection_backoff_s = 2.0
         with self.state_lock:
-            connected = bool(getattr(self.mavros_state, 'connected', False))
-            armed = bool(getattr(self.mavros_state, 'armed', False))
-            mode = str(getattr(self.mavros_state, 'mode', '') or '').upper()
+            connected, armed, mode = self._mavros_state_snapshot()
         if connected and armed and mode == 'AUTO':
             self._sync_auto_mission_injection(connected, armed, mode)
 
-    def _statustext_cb(self, msg):
-        text = str(getattr(msg, 'text', '') or '').strip()
-        if (not text.startswith('USVE1:')
-                and ' '.join(text.lower().split()) == 'mission complete'):
-            self._handle_auto_mission_complete()
-
     def _handle_auto_mission_complete(self):
+        with self.state_lock:
+            _, _, mode = self._mavros_state_snapshot()
+            stop_survey = bool(getattr(self, '_survey_active', False) and mode == 'AUTO')
         with self._ensure_mission_injection_lock():
             self._auto_mission_completed = True
+            self._mission_injection_epoch = getattr(self, '_mission_injection_epoch', 0) + 1
             need_stop = (getattr(self, '_mission_injection_source', None) == 'auto_mission'
-                         and bool(getattr(self, '_mission_injection_session_id', None)))
-        with self.state_lock:
-            mode = str(getattr(self.mavros_state, 'mode', '') or '').upper()
-            stop_survey = bool(getattr(self, '_survey_active', False) and mode == 'AUTO')
-        if need_stop:
-            threading.Thread(
-                target=self._stop_mission_injection_session,
-                kwargs={'reason': 'mission_complete', 'expected_source': 'auto_mission'},
-                daemon=True,
-            ).start()
-        if stop_survey:
-            threading.Thread(
-                target=self._stop_survey,
-                kwargs={'reason': 'mission_complete'},
-                daemon=True,
-            ).start()
+                         and (bool(getattr(self, '_mission_injection_session_id', None))
+                              or bool(getattr(self, '_mission_injection_in_flight', False))))
+        if stop_survey or need_stop:
+            def _finish_complete():
+                if stop_survey:
+                    self._stop_survey(reason='mission_complete')
+                if need_stop:
+                    self._stop_mission_injection_session(reason='mission_complete', expected_source='auto_mission')
+            threading.Thread(target=_finish_complete, daemon=True).start()
 
-    def _sync_auto_mission_injection(self, connected, armed, mode):
+    def _sync_auto_mission_injection(self, connected, armed, mode, skip_stop=False):
+        with self.state_lock:
+            _ = self._survey_active  # keep canonical lock order state_lock -> _mission_injection_lock
         with self._ensure_mission_injection_lock():
             if mode != 'AUTO' or not armed:
                 self._auto_mission_completed = False
                 self._mission_injection_halted = False
+                self._mission_injection_retry_after = 0.0
+                self._mission_injection_backoff_s = 2.0
             active_auto = bool(
                 connected and armed and mode == 'AUTO'
                 and not getattr(self, '_auto_mission_completed', False)
                 and not getattr(self, '_mission_injection_halted', False)
-                and not self._survey_active
             )
-            session_id = self._mission_injection_session_id
-            source = self._mission_injection_source
-        if active_auto and not session_id:
+            session_id = getattr(self, '_mission_injection_session_id', None)
+            source = getattr(self, '_mission_injection_source', None)
+            in_flight = bool(getattr(self, '_mission_injection_in_flight', False))
+            retry_after = float(getattr(self, '_mission_injection_retry_after', 0.0) or 0.0)
+            now = time.monotonic()
+        if active_auto and not session_id and not in_flight and now >= retry_after:
             threading.Thread(
                 target=self._start_mission_injection_session,
                 kwargs={'source': 'auto_mission'},
                 daemon=True,
             ).start()
-        elif (not connected or not armed or mode != 'AUTO') and source == 'auto_mission' and session_id:
+        elif not skip_stop and (not connected or not armed or mode != 'AUTO') and source == 'auto_mission' and session_id:
             threading.Thread(
                 target=self._stop_mission_injection_session,
                 kwargs={'reason': 'auto_inactive', 'expected_source': 'auto_mission'},
@@ -451,48 +476,89 @@ class MAVLinkTriggerNode(object):
             ).start()
 
     def _start_mission_injection_session(self, source='auto_mission', speed=None):
+        with self.state_lock:
+            connected, armed, mode = self._mavros_state_snapshot()
         with self._ensure_mission_injection_lock():
             if getattr(self, '_mission_injection_session_id', None):
                 if getattr(self, '_mission_injection_source', None) == source:
                     return True
                 return False
+            if getattr(self, '_mission_injection_in_flight', False):
+                return False
             if source == 'auto_mission':
-                with self.state_lock:
-                    connected = bool(getattr(self.mavros_state, 'connected', False))
-                    armed = bool(getattr(self.mavros_state, 'armed', False))
-                    mode = str(getattr(self.mavros_state, 'mode', '') or '').upper()
                 if (not (connected and armed and mode == 'AUTO')
                         or getattr(self, '_auto_mission_completed', False)
                         or getattr(self, '_mission_injection_halted', False)):
                     return False
+                if time.monotonic() < float(getattr(self, '_mission_injection_retry_after', 0.0) or 0.0):
+                    return False
+            self._mission_injection_in_flight = True
+            start_epoch = getattr(self, '_mission_injection_epoch', 0)
+            session_id = uuid.uuid4().hex
+        ok = False
+        need_compensate = False
+        try:
             config = self._load_config() or self._get_default_config()
             if speed is None:
                 policy = self._sampling_injection_policy(config, source=source)
                 speed = policy.get('speed') or self._default_injection_speed(config)
-            session_id = uuid.uuid4().hex
             ok, _ = self._call_control_transaction('mission_injection_start', {
                 'session_id': session_id,
                 'source': source,
                 'speed': int(speed),
+                '_issued_monotonic': time.monotonic(),
             })
-            if ok:
-                self._mission_injection_session_id = session_id
-                self._mission_injection_source = source
-            return ok
+            with self.state_lock:
+                connected, armed, mode = self._mavros_state_snapshot()
+            with self._ensure_mission_injection_lock():
+                self._mission_injection_in_flight = False
+                still_valid = (
+                    getattr(self, '_mission_injection_epoch', 0) == start_epoch
+                    and getattr(self, '_mission_injection_session_id', None) is None
+                    and (
+                        source != 'auto_mission'
+                        or (connected and armed and mode == 'AUTO'
+                            and not getattr(self, '_auto_mission_completed', False)
+                            and not getattr(self, '_mission_injection_halted', False))
+                    )
+                )
+                if ok and still_valid:
+                    self._mission_injection_session_id = session_id
+                    self._mission_injection_source = source
+                    self._mission_injection_backoff_s = 2.0
+                    self._mission_injection_retry_after = 0.0
+                    return True
+                if ok and not still_valid:
+                    need_compensate = True
+                elif not ok:
+                    backoff = float(getattr(self, '_mission_injection_backoff_s', 2.0) or 2.0)
+                    self._mission_injection_retry_after = time.monotonic() + backoff
+                    self._mission_injection_backoff_s = min(15.0, backoff * 2.0)
+            if need_compensate:
+                self._call_control_transaction('mission_injection_stop', {
+                    'session_id': session_id,
+                    'reason': 'start_superseded',
+                })
+            return False
+        except Exception:
+            with self._ensure_mission_injection_lock():
+                self._mission_injection_in_flight = False
+            raise
 
     def _stop_mission_injection_session(self, reason='mission_end', expected_source=None):
         with self._ensure_mission_injection_lock():
+            self._mission_injection_epoch = getattr(self, '_mission_injection_epoch', 0) + 1
             session_id = getattr(self, '_mission_injection_session_id', None)
             source = getattr(self, '_mission_injection_source', None)
             if not session_id or (expected_source and source != expected_source):
                 return True
             self._mission_injection_session_id = None
             self._mission_injection_source = None
-            ok, _ = self._call_control_transaction('mission_injection_stop', {
-                'session_id': session_id,
-                'reason': str(reason),
-            })
-            return ok
+        ok, _ = self._call_control_transaction('mission_injection_stop', {
+            'session_id': session_id,
+            'reason': str(reason),
+        })
+        return ok
 
 
     def _velocity_cb(self, msg):
@@ -957,10 +1023,17 @@ class MAVLinkTriggerNode(object):
         rospy.loginfo("Handling sampling completion: success=%s reason=%s", success, reason)
         wp_seq = sampling_context.get('waypoint_seq', self.current_waypoint)
         if not (was_survey_sample and success and not cancelled):
-            preserve_injection = bool(
-                success and not cancelled and not was_survey_sample
-                and getattr(self, '_mission_injection_session_id', None)
-            )
+            preserve_injection = False
+            if success and not cancelled and not was_survey_sample:
+                with self.state_lock:
+                    connected, armed, mode = self._mavros_state_snapshot()
+                with self._ensure_mission_injection_lock():
+                    preserve_injection = bool(
+                        connected and armed and mode == 'AUTO'
+                        and getattr(self, '_mission_injection_session_id', None)
+                        and not getattr(self, '_auto_mission_completed', False)
+                        and not getattr(self, '_mission_injection_halted', False)
+                    )
             if preserve_injection:
                 cleaned, superseded = self._cleanup_sampling_attempt(
                     sampling_context, reason, preserve_injection=True)
@@ -1086,6 +1159,13 @@ class MAVLinkTriggerNode(object):
         reported = data.get('sampling_context')
         if not isinstance(reported, dict):
             return
+        if (bool(data.get('running'))
+                and str(data.get('preflight_phase') or '').strip().lower() in ('', 'idle', 'complete')):
+            with self.state_lock:
+                ctx = self.current_sampling_context
+                if (isinstance(ctx, dict) and reported.get('attempt_id')
+                        and ctx.get('attempt_id') == reported.get('attempt_id')):
+                    ctx['measurement_started'] = True
         self._emit_request_event(reported.get('mavlink_request'), 'progress',
                                  reason=data.get('terminal_reason') or '',
                                  attempt_id=reported.get('attempt_id'),
@@ -1247,6 +1327,7 @@ class MAVLinkTriggerNode(object):
         reason = getattr(self._command_context, 'cancel_reason', '') or 'operator_stop'
         if expected_context is None:
             with self._ensure_mission_injection_lock():
+                self._mission_injection_epoch = getattr(self, '_mission_injection_epoch', 0) + 1
                 self._mission_injection_halted = True
                 self._mission_injection_session_id = None
                 self._mission_injection_source = None
@@ -1291,6 +1372,7 @@ class MAVLinkTriggerNode(object):
                 self._survey_owner_attempt_id = None
             if expected_context is None:
                 with self._ensure_mission_injection_lock():
+                    self._mission_injection_epoch = getattr(self, '_mission_injection_epoch', 0) + 1
                     self._mission_injection_halted = True
                     self._mission_injection_session_id = None
                     self._mission_injection_source = None
@@ -1437,6 +1519,15 @@ class MAVLinkTriggerNode(object):
             command = json.loads(msg.data)
             if isinstance(command, dict) and command.get('action') == 'mission_complete':
                 self._handle_auto_mission_complete()
+                return
+            if isinstance(command, dict) and command.get('action') == 'mission_restarted':
+                with self._ensure_mission_injection_lock():
+                    self._auto_mission_completed = False
+                    self._mission_injection_retry_after = 0.0
+                    self._mission_injection_backoff_s = 2.0
+                with self.state_lock:
+                    connected, armed, mode = self._mavros_state_snapshot()
+                self._sync_auto_mission_injection(connected, armed, mode)
                 return
             action, sample_id = command['action'], command['sample_id']
             token = command.get('fcu_token')
@@ -2103,12 +2194,17 @@ class MAVLinkTriggerNode(object):
         if context['source'] == 'survey':
             self._survey_owner_attempt_id = context['attempt_id']
         context['started'] = False
+        context['measurement_started'] = False
         if isinstance(getattr(self, 'current_sampling_context', None), dict):
             self.current_sampling_context.update(context)
         payload = dict(steps)
         payload['_issued_monotonic'] = (getattr(getattr(self, '_command_context', None), 'issued_at', None)
                                         or time.monotonic())
         payload.update(context)
+        with self._ensure_mission_injection_lock():
+            inj_session_id = getattr(self, '_mission_injection_session_id', None)
+        if inj_session_id:
+            payload['injection_session_id'] = inj_session_id
         payload['transaction_only'] = True
         self._prepared_automation_payload = payload
         # Compatibility observers can inspect this; pump only loads it in the
@@ -2413,8 +2509,8 @@ class MAVLinkTriggerNode(object):
                 defaults["survey_max_position_age_s"],
             )),
             "survey_continuous_mode": _bool_or_default(
-                raw.get("survey_continuous_mode", True),
-                True,
+                raw.get("survey_continuous_mode", defaults.get("survey_continuous_mode", True)),
+                defaults.get("survey_continuous_mode", True),
             ),
         }
 
@@ -2624,6 +2720,9 @@ class MAVLinkTriggerNode(object):
             self._survey_generation = uuid.uuid4().hex
             self._survey_request = getattr(self._command_context, 'request', None)
             self._survey_interval = max(1.0, float(interval) if interval > 0 else gate["survey_interval_s"])
+            with self.state_lock:
+                connected, armed, mode = self._mavros_state_snapshot()
+                self._survey_started_in_auto = bool(connected and armed and mode == 'AUTO')
             self._survey_active = True
             self._survey_thread = threading.Thread(target=self._survey_loop, args=(self._survey_generation,), daemon=True)
             rospy.loginfo("Survey started, interval=%.1fs", self._survey_interval)
@@ -2645,6 +2744,7 @@ class MAVLinkTriggerNode(object):
                 return True
             self._survey_active = False
             self._survey_sample_active = False
+            self._survey_started_in_auto = False
             self._survey_generation = None
             self._survey_owner_attempt_id = None
             was_sampling = self.is_sampling
@@ -2652,14 +2752,19 @@ class MAVLinkTriggerNode(object):
             self.is_sampling = False
             self.current_sampling_context = None
             self._prepared_automation_payload = None
+            connected, armed, mode = self._mavros_state_snapshot()
         # Pump cleanup owns both step motors and injection, scoped to the last
         # acquisition. A late Survey stop must never switch off a newer owner.
         owned = bool(context.get('attempt_id'))
-        preserve_mission_injection = bool(
-            reason == 'survey_stop'
-            and getattr(self, '_mission_injection_session_id', None)
-            and getattr(self, '_mission_injection_source', None) == 'auto_mission'
-        )
+        with self._ensure_mission_injection_lock():
+            preserve_mission_injection = bool(
+                reason == 'survey_stop'
+                and connected and armed and mode == 'AUTO'
+                and getattr(self, '_mission_injection_session_id', None)
+                and getattr(self, '_mission_injection_source', None) == 'auto_mission'
+                and not getattr(self, '_auto_mission_completed', False)
+                and not getattr(self, '_mission_injection_halted', False)
+            )
         if owned:
             if preserve_mission_injection:
                 cleaned, superseded = self._cleanup_sampling_attempt(
@@ -2673,9 +2778,13 @@ class MAVLinkTriggerNode(object):
                 outcome, result_reason = 'cancelled', 'cleanup_superseded'
             elif not cleaned:
                 outcome, result_reason = 'failed', 'control_stop_failed'
-            elif context.get('continuous_survey') and context.get('started'):
+            elif context.get('continuous_survey') and context.get('measurement_started'):
                 outcome = 'succeeded'
                 result_reason = 'mission_complete' if reason == 'mission_complete' else 'survey_completed'
+            elif reason == 'mission_complete':
+                outcome, result_reason = 'cancelled', 'mission_complete'
+            elif reason == 'auto_inactive':
+                outcome, result_reason = 'cancelled', 'auto_inactive'
             else:
                 outcome, result_reason = 'cancelled', 'operator_stop'
             self._emit_sample_record(context, outcome, result_reason)
@@ -2757,7 +2866,8 @@ class MAVLinkTriggerNode(object):
                 owner_attempt = context.get('attempt_id') or (
                     getattr(self, '_survey_owner_attempt_id', None) if survey_active else None)
 
-            injection_session_id = getattr(self, '_mission_injection_session_id', None)
+            with self._ensure_mission_injection_lock():
+                injection_session_id = getattr(self, '_mission_injection_session_id', None)
             if ((sampling or survey_active) and owner_attempt) or injection_session_id:
                 if (sampling and context.get('source') == 'fcu' and
                         (self._state_received_at is None or time.monotonic() - self._state_received_at > 3.0)):

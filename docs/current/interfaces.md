@@ -26,7 +26,8 @@
 | `/usv/mission_status` | `std_msgs/String` | pub | 任务阶段（`IDLE`、`SAMPLING`、`RESUMING_AUTO` 等） |
 | `/usv/trigger_status` | `std_msgs/String` | pub | 触发状态（开始、停止、暂停、校准等） |
 | `/usv/sampling_owner` | `std_msgs/String` | pub/sub | 当前采样归属、`injection_session_id` 与租约续约心跳 |
-| `/usv/fcu_sampling` | `std_msgs/String` | pub/sub | 飞控 `31021` 航点采样 START 投递与 `"mission_complete"` 完结事件 |
+| `/usv/fcu_sampling` | `std_msgs/String` | pub/sub | 飞控 `31021` 航点采样 START 投递，以及 `usv_mavlink_router_bridge` 从 MAVLink `STATUSTEXT` / `MISSION_CURRENT` 转发的 `"mission_complete"` 与 `"mission_restarted"` 事件 |
+| `/mavros/mission/waypoints` | `mavros_msgs/WaypointList` | sub | `AUTO` 航线航点变更监听（`mavlink_trigger_node` 忽略 `seq=0` Home 点变更） |
 | `/usv/sampling_result` | `std_msgs/String` | pub/sub | 采样接受与最终结果回报 |
 | `/usv/bridge_diagnostics` | `std_msgs/String` | pub | router bridge 诊断 JSON |
 | `/usv/gps_diagnostics` | `std_msgs/String` | pub | FCU 原始 GNSS 与定位绑定诊断 JSON（2 Hz） |
@@ -47,6 +48,7 @@
 | `/usv/pump_stop` | `std_srvs/Trigger` | 紧急停泵 |
 | `/usv/automation_start` | `std_srvs/Trigger` | 启动当前自动化步骤（带上下文启动使用 `srv/ControlCommand.srv`） |
 | `/usv/automation_stop` | `std_srvs/Trigger` | 停止自动化并停泵 |
+| `/usv/control_command` | `usv_ros/ControlCommand` | 同步控制动作入口（支持 `automation_start`、`automation_cleanup`、`mission_injection_start`、`mission_injection_stop`、`manual_stop_all`、`injection_off` 等） |
 | `/usv/automation_pause` | `std_srvs/Trigger` | 暂停自动化 |
 | `/usv/automation_resume` | `std_srvs/Trigger` | 恢复自动化 |
 | `/usv/injection_pump_on` / `off` / `get_status` | `std_srvs/Trigger` | 进样泵启停与状态查询 |
@@ -164,7 +166,7 @@ curl -X POST http://127.0.0.1:5000/api/hardware/apply \
 | 开环角度 | `XEFV5J90.000` | X 轴正转，5 RPM，90° |
 | 连续转动 | `XEFV5JG` | X 轴连续正转 |
 | 停止单轴 | `XDFV0J0` | X 轴停止 |
-| 全局停止与查询 | `STOPALL`、`PIDSTOP`、`PIDQUERY`、`ADS_STATUS:` | 停机确认（`PIDSTOP` 回 `PID_STOP:ALL`）、PID 参数查询与分光状态屏障 |
+| 全局停止与查询 | `STOPALL`、`PIDSTOP`、`PIDQUERY`、`ADSSTATUS?` | `STOPALL` 停全部步进与进样泵；`PIDSTOP` 仅停 4 轴步进/PID 并回 `PID_STOP:ALL`（保留进样泵）；`PIDQUERY` 查询 PID 参数；`ADSSTATUS?` 为下行分光状态查询（回显 `ADS_STATUS:`） |
 | PID 参数 | `PIDCFG:0.14,0.015,0.06,1.0,8.0` | 配置 PID 增益与速度限幅 |
 | 进样泵 | `PUMP:ON`、`PUMP:OFF`、`PUMP:SET:60`、`PUMP:STATUS` | 开关、占空比/速度设定与只读状态查询 |
 | I2C 映射 | `I2CMAP:X=0,Y=3,Z=4,A=7,SPEC=2` | TCA 通道映射 |
