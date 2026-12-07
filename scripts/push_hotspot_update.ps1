@@ -1,6 +1,6 @@
 param(
-    [string]$Target = 'jetson@10.42.0.1',
-    [string]$RemoteBundle = '~/usv_ros_update.bundle',
+    [string]$Target = '',
+    [string]$RemoteBundle = '',
     [switch]$Deploy,
     [switch]$NoBuild,
     [switch]$AllowDirtyLocal,
@@ -8,6 +8,19 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+try {
+    [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch {}
+
+if (-not $Target) {
+    $Target = if ($env:USV_BAT_TARGET) { $env:USV_BAT_TARGET } else { 'jetson@10.42.0.1' }
+}
+if (-not $RemoteBundle) {
+    $RemoteBundle = if ($env:USV_BAT_REMOTE_BUNDLE) { $env:USV_BAT_REMOTE_BUNDLE } else { '~/usv_ros_update.bundle' }
+}
 
 function Assert-SafeArg {
     param(
@@ -20,8 +33,11 @@ function Assert-SafeArg {
     }
 }
 
-Assert-SafeArg -Value $Target -Pattern '^([A-Za-z0-9_.\-]+@)?[A-Za-z0-9_.\-]+$' -Name 'Target'
-Assert-SafeArg -Value $RemoteBundle -Pattern '^[~/A-Za-z0-9_.\-]+$' -Name 'RemoteBundle'
+Assert-SafeArg -Value $Target -Pattern '^([A-Za-z0-9_][A-Za-z0-9_.\-]*@)?[A-Za-z0-9][A-Za-z0-9_.\-]*$' -Name 'Target'
+Assert-SafeArg -Value $RemoteBundle -Pattern '^(~/|/)?[A-Za-z0-9_][A-Za-z0-9_./\-]*$' -Name 'RemoteBundle'
+if ($RemoteBundle -match '(^|/)\.\.(/|$)') {
+    throw "Invalid RemoteBundle: '$RemoteBundle'"
+}
 
 $RepoDir = Split-Path -Parent $PSScriptRoot
 
@@ -34,7 +50,18 @@ if ($Deploy -and -not (Get-Command 'ssh' -ErrorAction SilentlyContinue)) {
     throw "Required tool 'ssh' was not found in PATH."
 }
 
-$dirty = & git -C $RepoDir status --porcelain
+function Invoke-NativeAllowStderr {
+    param([scriptblock]$Action)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $Action
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+$dirty = Invoke-NativeAllowStderr { & git -C $RepoDir status --porcelain }
 if ($LASTEXITCODE -ne 0) {
     throw 'git status failed.'
 }
@@ -46,12 +73,18 @@ if ($dirty -and -not $AllowDirtyLocal) {
     exit 1
 }
 
-$HeadFull = (& git -C $RepoDir rev-parse HEAD).Trim()
+$HeadFullRaw = Invoke-NativeAllowStderr { & git -C $RepoDir rev-parse HEAD }
+$HeadFull = if ($null -eq $HeadFullRaw) { '' } else { ([string]$HeadFullRaw).Trim() }
 if ($LASTEXITCODE -ne 0 -or -not $HeadFull) {
     throw 'Failed to resolve local HEAD commit.'
 }
-$HeadShort = (& git -C $RepoDir rev-parse --short HEAD).Trim()
-$Branch = (& git -C $RepoDir branch --show-current).Trim()
+$HeadShortRaw = Invoke-NativeAllowStderr { & git -C $RepoDir rev-parse --short HEAD }
+$HeadShort = if ($null -eq $HeadShortRaw) { '' } else { ([string]$HeadShortRaw).Trim() }
+$BranchRaw = Invoke-NativeAllowStderr { & git -C $RepoDir branch --show-current }
+if ($LASTEXITCODE -ne 0) {
+    throw "git branch --show-current failed (exit $LASTEXITCODE)."
+}
+$Branch = if ($null -eq $BranchRaw) { '' } else { ([string]$BranchRaw).Trim() }
 if (-not $Branch) {
     $Branch = 'detached'
 }
@@ -66,13 +99,13 @@ Write-Host "[usv-hotspot-update] branch=$Branch head=$HeadShort"
 Write-Host "[usv-hotspot-update] target=$Target remote=$RemoteBundle"
 Write-Host '[usv-hotspot-update] creating bundle...'
 
-& git -C $RepoDir bundle create $Bundle HEAD
+Invoke-NativeAllowStderr { & git -C $RepoDir bundle create $Bundle HEAD }
 if ($LASTEXITCODE -ne 0) {
     throw "git bundle create failed (exit $LASTEXITCODE)."
 }
 
 Write-Host '[usv-hotspot-update] verifying bundle...'
-& git -C $RepoDir bundle verify $Bundle
+Invoke-NativeAllowStderr { & git -C $RepoDir bundle verify $Bundle }
 if ($LASTEXITCODE -ne 0) {
     throw "git bundle verify failed (exit $LASTEXITCODE)."
 }
@@ -84,7 +117,7 @@ $SshOpts = @(
 )
 
 Write-Host '[usv-hotspot-update] sending bundle over hotspot...'
-& scp @SshOpts -- $Bundle "${Target}:${RemoteBundle}"
+Invoke-NativeAllowStderr { & scp @SshOpts -- $Bundle "${Target}:${RemoteBundle}" }
 if ($LASTEXITCODE -ne 0) {
     Write-Host '[usv-hotspot-update] ERROR: scp failed' -ForegroundColor Red
     Write-Host "Bundle kept at: $Bundle"
@@ -120,11 +153,11 @@ case "$RAW_BUNDLE" in
     "~/"*)
         BUNDLE_PATH="$HOME/${RAW_BUNDLE:2}"
         ;;
-    "~")
-        BUNDLE_PATH="$HOME"
+    /*)
+        BUNDLE_PATH="$RAW_BUNDLE"
         ;;
     *)
-        BUNDLE_PATH="$RAW_BUNDLE"
+        BUNDLE_PATH="$HOME/$RAW_BUNDLE"
         ;;
 esac
 
@@ -132,7 +165,8 @@ WS_DIR="${USV_WS_DIR:-$HOME/usv_ws}"
 PKG_DIR="$WS_DIR/src/usv_ros"
 IMPORT_SH="$PKG_DIR/scripts/import_hotspot_update.sh"
 STATUS_SH="$PKG_DIR/scripts/status_usv_all.sh"
-LOG_DIR="$WS_DIR/.usv_run/logs"
+RUN_DIR="$WS_DIR/.usv_run"
+LOG_DIR="$RUN_DIR/logs"
 mkdir -p "$LOG_DIR"
 
 if [[ ! -f "$IMPORT_SH" ]]; then
@@ -140,12 +174,32 @@ if [[ ! -f "$IMPORT_SH" ]]; then
     exit 2
 fi
 
-STAMP="$(date -u +%Y%m%d_%H%M%S)"
+if command -v tmux >/dev/null 2>&1 && tmux has-session -t usv_deploy 2>/dev/null; then
+    echo "[usv-hotspot-deploy] ERROR: another deploy is already running in tmux session 'usv_deploy'; check $LOG_DIR/hotspot_deploy_*.log or attach with 'tmux attach -t usv_deploy'" >&2
+    exit 1
+fi
+
+PID_FILE="$RUN_DIR/hotspot_deploy.pid"
+if [[ -f "$PID_FILE" ]]; then
+    old_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+        echo "[usv-hotspot-deploy] ERROR: another deploy process (pid=$old_pid) is already running; check $LOG_DIR/hotspot_deploy_*.log" >&2
+        exit 1
+    fi
+    rm -f "$PID_FILE"
+fi
+
+if ! grep -Fq -- "core.fileMode=false" "$IMPORT_SH"; then
+    echo "[usv-hotspot-deploy] WARNING: remote import_hotspot_update.sh lacks core.fileMode=false; if permission-bit changes block upgrade, run: git -C \"$PKG_DIR\" checkout -- ." >&2
+fi
+
+STAMP="$(date -u +%Y%m%d_%H%M%S)_$$"
 LOG_FILE="$LOG_DIR/hotspot_deploy_${STAMP}.log"
 RC_FILE="$LOG_DIR/hotspot_deploy_${STAMP}.rc"
+RC_TMP="${RC_FILE}.tmp.$$"
 RUNNER_FILE="$LOG_DIR/hotspot_deploy_${STAMP}.sh"
 : > "$LOG_FILE"
-rm -f "$RC_FILE"
+rm -f "$RC_FILE" "$RC_TMP"
 
 IMPORT_CMD=("bash" "$IMPORT_SH" "$BUNDLE_PATH" "--restart")
 if [[ "$DO_BUILD" == "true" ]]; then
@@ -162,42 +216,85 @@ fi
     printf '%q ' "${IMPORT_CMD[@]}"
     printf '\n'
     echo 'rc=$?'
-    printf 'printf "%%s\\n" "$rc" > %q\n' "$RC_FILE"
+    printf 'printf "%%s\\n" "$rc" > %q && mv -f %q %q\n' "$RC_TMP" "$RC_TMP" "$RC_FILE"
     echo 'exit "$rc"'
 } > "$RUNNER_FILE"
 chmod +x "$RUNNER_FILE"
 
+DEPLOY_MODE="nohup"
+DEPLOY_PID=""
 echo "[usv-hotspot-deploy] log=$LOG_FILE"
 if command -v tmux >/dev/null 2>&1; then
+    DEPLOY_MODE="tmux"
     echo "[usv-hotspot-deploy] running in detached tmux session 'usv_deploy'"
-    echo "[usv-hotspot-deploy] if SSH disconnects, reconnect and run: tmux attach -t usv_deploy"
-    tmux kill-session -t usv_deploy >/dev/null 2>&1 || true
-    tmux new-session -d -s usv_deploy "bash '$RUNNER_FILE' > '$LOG_FILE' 2>&1"
+    echo "[usv-hotspot-deploy] if SSH disconnects, reconnect and run: tail -f \"$LOG_FILE\""
+    tmux new-session -d -s usv_deploy "$(printf 'bash %q > %q 2>&1' "$RUNNER_FILE" "$LOG_FILE")"
 else
     echo "[usv-hotspot-deploy] tmux not found; running detached with nohup"
-    nohup setsid bash "$RUNNER_FILE" > "$LOG_FILE" 2>&1 </dev/null &
+    echo "[usv-hotspot-deploy] if SSH disconnects, reconnect and run: tail -f \"$LOG_FILE\""
+    if command -v setsid >/dev/null 2>&1; then
+        nohup setsid bash "$RUNNER_FILE" > "$LOG_FILE" 2>&1 </dev/null &
+    else
+        nohup bash "$RUNNER_FILE" > "$LOG_FILE" 2>&1 </dev/null &
+    fi
+    DEPLOY_PID=$!
+    echo "$DEPLOY_PID" > "$PID_FILE"
 fi
 
-printed=0
-while [[ ! -f "$RC_FILE" ]]; do
+flush_new_log() {
+    local total
     total=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
     if (( total > printed )); then
-        sed -n "$((printed + 1)),${total}p" "$LOG_FILE"
+        tail -n +$((printed + 1)) "$LOG_FILE"
         printed=$total
+        return 0
+    fi
+    return 1
+}
+
+deploy_alive() {
+    if [[ "$DEPLOY_MODE" == "tmux" ]]; then
+        tmux has-session -t usv_deploy 2>/dev/null
+    else
+        [[ -n "$DEPLOY_PID" ]] && kill -0 "$DEPLOY_PID" 2>/dev/null
+    fi
+}
+
+printed=0
+idle_s=0
+while [[ ! -f "$RC_FILE" ]]; do
+    if flush_new_log; then
+        idle_s=0
+    else
+        idle_s=$((idle_s + 1))
+        if (( idle_s >= 30 )); then
+            echo "[usv-hotspot-deploy] still running (remote deploy active)..."
+            idle_s=0
+        fi
+    fi
+    if [[ ! -f "$RC_FILE" ]] && ! deploy_alive; then
+        sleep 1
+        if [[ ! -f "$RC_FILE" ]]; then
+            flush_new_log || true
+            rm -f "$RUNNER_FILE" "$PID_FILE"
+            echo "[usv-hotspot-deploy] ERROR: remote deploy process exited unexpectedly without exit code (possible OOM kill); inspect $LOG_FILE" >&2
+            exit 1
+        fi
+        break
     fi
     sleep 1
 done
 
-total=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
-if (( total > printed )); then
-    sed -n "$((printed + 1)),${total}p" "$LOG_FILE"
+flush_new_log || true
+rc="$(tr -d '[:space:]' < "$RC_FILE" 2>/dev/null || true)"
+rm -f "$RUNNER_FILE" "$RC_FILE" "$PID_FILE"
+
+if [[ ! "$rc" =~ ^[0-9]+$ ]]; then
+    echo "[usv-hotspot-deploy] ERROR: invalid or empty remote exit code (possible full disk); inspect $LOG_FILE" >&2
+    exit 1
 fi
-
-rc="$(cat "$RC_FILE" 2>/dev/null || echo 1)"
-rm -f "$RUNNER_FILE"
-
-if [[ "$rc" -ne 0 ]]; then
-    echo "[usv-hotspot-deploy] ERROR: remote import failed (exit=$rc)" >&2
+if (( rc != 0 )); then
+    echo "[usv-hotspot-deploy] ERROR: remote import failed (exit=$rc); inspect $LOG_FILE" >&2
     exit "$rc"
 fi
 
@@ -211,22 +308,44 @@ fi
 
 echo "[usv-hotspot-deploy] checking runtime status..."
 sleep 2
-STATUS_OUT="$(bash "$STATUS_SH")"
-printf '%s\n' "$STATUS_OUT"
-for svc in "roscore: RUNNING" "mavlink_router: RUNNING" "usv_system: RUNNING"; do
-    if ! printf '%s\n' "$STATUS_OUT" | grep -Fq "$svc"; then
-        echo "[usv-hotspot-deploy] ERROR: service not running after deploy: $svc" >&2
-        exit 1
+STATUS_OK="false"
+STATUS_OUT=""
+for attempt in 1 2 3; do
+    STATUS_OUT="$(bash "$STATUS_SH")"
+    if printf '%s\n' "$STATUS_OUT" | grep -Fq "roscore: RUNNING" \
+        && printf '%s\n' "$STATUS_OUT" | grep -Fq "mavlink_router: RUNNING" \
+        && printf '%s\n' "$STATUS_OUT" | grep -Fq "usv_system: RUNNING" \
+        && printf '%s\n' "$STATUS_OUT" | grep -Fq "web_port=listening" \
+        && ! printf '%s\n' "$STATUS_OUT" | grep -Fq "ros_nodes: DEGRADED" \
+        && ! printf '%s\n' "$STATUS_OUT" | grep -Fq "ros_nodes: EMPTY"; then
+        STATUS_OK="true"
+        break
+    fi
+    if (( attempt < 3 )) && printf '%s\n' "$STATUS_OUT" | grep -Fq "usv_system: RUNNING"; then
+        sleep 3
+    else
+        break
     fi
 done
+printf '%s\n' "$STATUS_OUT"
+if [[ "$STATUS_OK" != "true" ]]; then
+    echo "[usv-hotspot-deploy] ERROR: runtime health check failed after deploy (expected RUNNING core services, web_port=listening, and healthy ros_nodes)" >&2
+    exit 1
+fi
 '@
 
 $RemoteScriptLf = $RemoteScript -replace "`r`n", "`n"
-$ScriptB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($RemoteScriptLf))
-$RemoteCmd = "printf '%s' '$ScriptB64' | base64 -d | bash -s -- '$RemoteBundle' '$BuildFlag' '$AutoStashFlag' '$HeadFull'"
+$RawBytes = [System.Text.Encoding]::UTF8.GetBytes($RemoteScriptLf)
+$CompressedStream = New-Object System.IO.MemoryStream
+$GzipStream = New-Object System.IO.Compression.GZipStream($CompressedStream, [System.IO.Compression.CompressionMode]::Compress)
+$GzipStream.Write($RawBytes, 0, $RawBytes.Length)
+$GzipStream.Dispose()
+$ScriptB64 = [Convert]::ToBase64String($CompressedStream.ToArray())
+$CompressedStream.Dispose()
+$RemoteCmd = "printf '%s' '$ScriptB64' | base64 -d | gzip -dc | bash -s -- '$RemoteBundle' '$BuildFlag' '$AutoStashFlag' '$HeadFull'"
 
 Write-Host '[usv-hotspot-update] running remote import/build/restart on Jetson...'
-& ssh @SshOpts $Target $RemoteCmd
+Invoke-NativeAllowStderr { & ssh @SshOpts -- $Target $RemoteCmd }
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[usv-hotspot-update] ERROR: remote deploy failed (exit $LASTEXITCODE)" -ForegroundColor Red
     exit $LASTEXITCODE

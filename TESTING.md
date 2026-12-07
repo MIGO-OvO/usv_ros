@@ -1,6 +1,6 @@
 # USV ROS 系统测试与现场排障手册
 
-Updated: 2026-06-03
+Updated: 2026-12-07
 
 关键词：Jetson Nano、ROS Noetic、systemd、开机自启、热点、MAVROS、mavlink-routerd、QGC、泵控、分光计、航点采样。
 
@@ -112,6 +112,7 @@ ssh -N -L 5000:127.0.0.1:5000 jetson@<Jetson_IP>
 | `WEB_PORT` | `5000` | Web 服务端口 |
 | `USV_BOOT_WAIT_SECONDS` | `90` | 热点/Web 等待超时 |
 | `USV_STRICT_SELF_CHECK` | `true` | 要求预期 ROS 节点已注册。MAVROS 连接状态由自检单独报告 |
+| `USV_KEEP_HOTSPOT_ON_BOOT_ERROR` | `true` | 启动或自检失败时保留已拉起的船载热点以便无线 SSH 排查；由 `install_boot_service.sh` 写入 systemd `Environment=` |
 
 无 Pixhawk、台架无飞控、只想验证热点/Web 时，先放宽严格自检：
 

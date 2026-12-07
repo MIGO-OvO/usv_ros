@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
@@ -14,6 +14,7 @@ INTERNET_IFACE="${INTERNET_IFACE:-wlan0}"
 INTERNET_BAND="${INTERNET_BAND:-2.4g}"
 INTERNET_WIFI_RECONNECT="${INTERNET_WIFI_RECONNECT:-false}"
 HOTSPOT_IFACE="${HOTSPOT_IFACE:-wlan1}"
+HOTSPOT_CONN_NAME="${HOTSPOT_CONN_NAME:-USV_AP}"
 HOTSPOT_IP="${HOTSPOT_IP:-10.42.0.1}"
 HOTSPOT_BAND="${HOTSPOT_BAND:-5g}"
 HOTSPOT_CHANNEL="${HOTSPOT_CHANNEL:-149}"
@@ -25,6 +26,7 @@ USV_KEEP_HOTSPOT_ON_BOOT_ERROR="${USV_KEEP_HOTSPOT_ON_BOOT_ERROR:-true}"
 BOOT_CHECK_LOG_FILE="${BOOT_CHECK_LOG_FILE:-$LOG_DIR/boot_check.log}"
 STARTED_ROS="false"
 HOTSPOT_ATTEMPTED="false"
+HOTSPOT_READY="false"
 
 prepare_boot_log() {
     mkdir -p "$RUN_DIR" "$LOG_DIR"
@@ -197,15 +199,40 @@ require_hotspot_self_check() {
     fi
 }
 
+should_keep_hotspot_on_boot_error() {
+    case "${USV_KEEP_HOTSPOT_ON_BOOT_ERROR,,}" in
+        false|0|no)
+            return 1
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+is_hotspot_already_ready() {
+    nmcli -t -f NAME,DEVICE,TYPE con show --active 2>/dev/null | awk -F: \
+        -v conn="$HOTSPOT_CONN_NAME" -v iface="$HOTSPOT_IFACE" \
+        '$1==conn && $2==iface && $3=="802-11-wireless" {found=1} END {exit(found?0:1)}' || return 1
+    ip -4 addr show "$HOTSPOT_IFACE" 2>/dev/null | grep -Fq "$HOTSPOT_IP/" || return 1
+    nmcli -g 802-11-wireless.ssid con show "$HOTSPOT_CONN_NAME" 2>/dev/null | grep -Fxq "$USV_HOTSPOT_SSID" || return 1
+}
+
 cleanup_on_error() {
     local exit_code=$?
     log_boot "ERROR: boot start failed, cleanup begin (exit=$exit_code)"
     if [[ "$STARTED_ROS" == "true" ]]; then
         run_as_usv_user bash "$SCRIPT_DIR/stop_usv_all.sh" | tee -a "$BOOT_CHECK_LOG_FILE" || true
     fi
-    if [[ "$HOTSPOT_ATTEMPTED" == "true" ]]; then
-        if [[ "$USV_KEEP_HOTSPOT_ON_BOOT_ERROR" == "true" ]]; then
+    if [[ "$HOTSPOT_READY" == "true" ]]; then
+        if should_keep_hotspot_on_boot_error; then
             log_boot "preserving hotspot after boot error for wireless recovery"
+        else
+            bash "$SCRIPT_DIR/stop_hotspot.sh" | tee -a "$BOOT_CHECK_LOG_FILE" || true
+        fi
+    elif [[ "$HOTSPOT_ATTEMPTED" == "true" ]]; then
+        if should_keep_hotspot_on_boot_error; then
+            log_boot "hotspot was not ready before boot error; skipping stop_hotspot.sh"
         else
             bash "$SCRIPT_DIR/stop_hotspot.sh" | tee -a "$BOOT_CHECK_LOG_FILE" || true
         fi
@@ -216,6 +243,9 @@ cleanup_on_error() {
 
 main() {
     prepare_boot_log
+    if [[ -s "$BOOT_CHECK_LOG_FILE" ]]; then
+        cp -f "$BOOT_CHECK_LOG_FILE" "${BOOT_CHECK_LOG_FILE}.prev" 2>/dev/null || true
+    fi
     : > "$BOOT_CHECK_LOG_FILE"
     trap cleanup_on_error ERR
 
@@ -234,14 +264,20 @@ main() {
 
     if is_hotspot_enabled; then
         HOTSPOT_ATTEMPTED="true"
-        bash "$SCRIPT_DIR/setup_hotspot.sh" "$USV_HOTSPOT_SSID" "$USV_HOTSPOT_PASSWORD" | tee -a "$BOOT_CHECK_LOG_FILE"
-        wait_for_hotspot
+        if is_hotspot_already_ready; then
+            HOTSPOT_READY="true"
+            log_boot "hotspot already active and ready (conn=$HOTSPOT_CONN_NAME iface=$HOTSPOT_IFACE ip=$HOTSPOT_IP); reusing without disconnect"
+        else
+            bash "$SCRIPT_DIR/setup_hotspot.sh" "$USV_HOTSPOT_SSID" "$USV_HOTSPOT_PASSWORD" | tee -a "$BOOT_CHECK_LOG_FILE"
+            wait_for_hotspot
+            HOTSPOT_READY="true"
+        fi
     else
         log_boot "skip hotspot setup: disabled"
     fi
 
-    run_as_usv_user bash "$SCRIPT_DIR/start_usv_all.sh"
     STARTED_ROS="true"
+    run_as_usv_user bash "$SCRIPT_DIR/start_usv_all.sh"
     run_self_check
 
     log_boot "boot start complete"

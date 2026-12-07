@@ -241,6 +241,9 @@ start_background_process() {
         rm -f "$pid_file"
     fi
 
+    # Assumes non-interactive script context; disable job control so setsid
+    # does not fork when sourced from an interactive shell with set -m.
+    set +m 2>/dev/null || true
     log "后台启动: $*"
     if command -v setsid >/dev/null 2>&1; then
         env -u USV_RUNTIME_LOCKED setsid nohup "$@" </dev/null >>"$log_file" 2>&1 &

@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions
 
 REM Create, verify, and send a usv_ros git bundle to Jetson over the USV hotspot.
 REM Usage:
@@ -17,7 +17,10 @@ REM   remote_bundle  = ~/usv_ros_update.bundle
 set "SCRIPT_DIR=%~dp0"
 set "TARGET="
 set "REMOTE_BUNDLE="
-set "PS_ARGS="
+set "OPT_DEPLOY=0"
+set "OPT_NO_BUILD=0"
+set "OPT_ALLOW_DIRTY=0"
+set "OPT_NO_AUTO_STASH=0"
 
 :parse_args
 if "%~1"=="" goto run_ps
@@ -25,24 +28,29 @@ if /i "%~1"=="-h" goto show_help
 if /i "%~1"=="--help" goto show_help
 if "%~1"=="/?" goto show_help
 if /i "%~1"=="--deploy" (
-    set "PS_ARGS=!PS_ARGS! -Deploy"
+    set "OPT_DEPLOY=1"
     shift
     goto parse_args
 )
 if /i "%~1"=="--no-build" (
-    set "PS_ARGS=!PS_ARGS! -NoBuild"
+    set "OPT_NO_BUILD=1"
     shift
     goto parse_args
 )
 if /i "%~1"=="--allow-dirty-local" (
-    set "PS_ARGS=!PS_ARGS! -AllowDirtyLocal"
+    set "OPT_ALLOW_DIRTY=1"
     shift
     goto parse_args
 )
 if /i "%~1"=="--no-auto-stash" (
-    set "PS_ARGS=!PS_ARGS! -NoAutoStash"
+    set "OPT_NO_AUTO_STASH=1"
     shift
     goto parse_args
+)
+set "CUR_ARG=%~1"
+if "%CUR_ARG:~0,1%"=="-" (
+    echo [usv-hotspot-update] ERROR: unknown option: %~1
+    exit /b 2
 )
 if not defined TARGET (
     set "TARGET=%~1"
@@ -58,14 +66,26 @@ goto parse_args
 :run_ps
 if not defined TARGET set "TARGET=jetson@10.42.0.1"
 if not defined REMOTE_BUNDLE set "REMOTE_BUNDLE=~/usv_ros_update.bundle"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%push_hotspot_update.ps1" -Target "%TARGET%" -RemoteBundle "%REMOTE_BUNDLE%"%PS_ARGS%
+set "USV_BAT_TARGET=%TARGET%"
+set "USV_BAT_REMOTE_BUNDLE=%REMOTE_BUNDLE%"
+set "PS_ARGS="
+if "%OPT_DEPLOY%"=="1" set "PS_ARGS=%PS_ARGS% -Deploy"
+if "%OPT_NO_BUILD%"=="1" set "PS_ARGS=%PS_ARGS% -NoBuild"
+if "%OPT_ALLOW_DIRTY%"=="1" set "PS_ARGS=%PS_ARGS% -AllowDirtyLocal"
+if "%OPT_NO_AUTO_STASH%"=="1" set "PS_ARGS=%PS_ARGS% -NoAutoStash"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%push_hotspot_update.ps1"%PS_ARGS%
 exit /b %ERRORLEVEL%
 
 :show_help
 echo Usage: create_hotspot_update.bat [jetson_target] [remote_bundle] [--deploy] [--no-build] [--allow-dirty-local] [--no-auto-stash]
 echo.
+echo Defaults:
+echo   jetson_target = jetson@10.42.0.1
+echo   remote_bundle = ~/usv_ros_update.bundle
+echo.
 echo Examples:
 echo   create_hotspot_update.bat
-echo   create_hotspot_update.bat usv --deploy
-echo   deploy_hotspot_update.bat usv
+echo   create_hotspot_update.bat --deploy
+echo   deploy_hotspot_update.bat
+echo   deploy_hotspot_update.bat jetson@10.42.0.1
 exit /b 0

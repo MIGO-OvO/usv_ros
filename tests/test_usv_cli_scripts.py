@@ -298,10 +298,13 @@ class UsvCliScriptTests(unittest.TestCase):
         ):
             self.assertIn(token, ps_script)
         self.assertNotIn("${RAW_BUNDLE#~/}", ps_script)
+        self.assertIn("tail -n +$((printed + 1))", ps_script)
+        self.assertNotIn("tmux kill-session -t usv_deploy", ps_script)
 
         create_bat = (SCRIPTS_DIR / "create_hotspot_update.bat").read_text(encoding="utf-8")
         self.assertIn("push_hotspot_update.ps1", create_bat)
         self.assertIn("--deploy", create_bat)
+        self.assertNotIn("EnableDelayedExpansion", create_bat)
 
         deploy_bat = (SCRIPTS_DIR / "deploy_hotspot_update.bat").read_text(encoding="utf-8")
         self.assertIn("create_hotspot_update.bat", deploy_bat)
@@ -313,6 +316,146 @@ class UsvCliScriptTests(unittest.TestCase):
         common_env = self._read_script("common_env.sh")
         bg_idx = common_env.index("start_background_process()")
         self.assertIn("setsid nohup", common_env[bg_idx:])
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "Windows PowerShell/Batch tests")
+    def test_windows_hotspot_deploy_scripts_detached_head_and_arg_safety(self):
+        with tempfile.TemporaryDirectory(prefix="usv-win-deploy-") as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            scripts_dir = repo / "scripts"
+            scripts_dir.mkdir(parents=True)
+            for name in ("create_hotspot_update.bat", "deploy_hotspot_update.bat", "push_hotspot_update.ps1"):
+                (scripts_dir / name).write_text(
+                    (SCRIPTS_DIR / name).read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+
+            env = dict(
+                os.environ,
+                GIT_AUTHOR_NAME="Test",
+                GIT_AUTHOR_EMAIL="test@example.invalid",
+                GIT_COMMITTER_NAME="Test",
+                GIT_COMMITTER_EMAIL="test@example.invalid",
+            )
+            subprocess.run(["git", "init", str(repo)], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            (repo / ".gitignore").write_text(".usv_updates/\n", encoding="utf-8")
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            subprocess.run(["git", "-C", str(repo), "checkout", "--detach", "HEAD"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+            stub_bin = root / "bin"
+            stub_bin.mkdir()
+            called_log = root / "called.log"
+            (stub_bin / "scp.cmd").write_text(f"@echo off\r\necho scp %*>> \"{called_log}\"\r\nexit /b 0\r\n", encoding="utf-8")
+            (stub_bin / "ssh.cmd").write_text(f"@echo off\r\necho ssh %*>> \"{called_log}\"\r\nexit /b 0\r\n", encoding="utf-8")
+            env["PATH"] = f"{stub_bin};{env['PATH']}"
+
+            # Detached HEAD must succeed without null-value Trim() error
+            res_detached = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(scripts_dir / "push_hotspot_update.ps1")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            self.assertEqual(res_detached.returncode, 0, res_detached.stdout)
+            self.assertIn("branch=detached", res_detached.stdout)
+
+            # Duplicate --deploy flag via deploy_hotspot_update.bat --deploy must not fail ParameterBindingException
+            res_dup = subprocess.run(
+                ["cmd.exe", "/c", str(scripts_dir / "deploy_hotspot_update.bat"), "--deploy"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            self.assertEqual(res_dup.returncode, 0, res_dup.stdout)
+
+            # Option injection / unknown flags must be rejected before calling scp/ssh
+            before_calls = called_log.read_text(encoding="utf-8") if called_log.exists() else ""
+            for cmd in (
+                ["cmd.exe", "/c", str(scripts_dir / "create_hotspot_update.bat"), "usv", "--allow-dirty"],
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(scripts_dir / "push_hotspot_update.ps1"), "-Target", "-Fevil.cfg"],
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(scripts_dir / "push_hotspot_update.ps1"), "-RemoteBundle", "--allow-dirty"],
+            ):
+                bad = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=20)
+                self.assertNotEqual(bad.returncode, 0, f"{cmd} unexpectedly succeeded: {bad.stdout}")
+            after_calls = called_log.read_text(encoding="utf-8") if called_log.exists() else ""
+            self.assertEqual(before_calls, after_calls)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash on Linux/WSL")
+    def test_remote_deploy_script_liveness_rc_validation_and_health_checks(self):
+        ps_text = (SCRIPTS_DIR / "push_hotspot_update.ps1").read_text(encoding="utf-8")
+        marker_start = "$RemoteScript = @'\n"
+        marker_end = "\n'@\n"
+        s_idx = ps_text.index(marker_start) + len(marker_start)
+        e_idx = ps_text.index(marker_end, s_idx)
+        remote_script = ps_text[s_idx:e_idx]
+
+        with tempfile.TemporaryDirectory(prefix="usv-remote-deploy-") as tmp:
+            root = Path(tmp)
+            remote_sh = root / "remote_deploy.sh"
+            remote_sh.write_text(remote_script, encoding="utf-8")
+            syntax = subprocess.run(["bash", "-n", str(remote_sh)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+            self.assertEqual(syntax.returncode, 0, syntax.stdout)
+
+            ws = root / "ws"
+            pkg = ws / "src/usv_ros"
+            scripts = pkg / "scripts"
+            scripts.mkdir(parents=True)
+            bindir = root / "bin"
+            bindir.mkdir()
+
+            subprocess.run(["git", "init", str(pkg)], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            subprocess.run(["git", "-C", str(pkg), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(pkg), "config", "user.email", "t@e.invalid"], check=True)
+            (scripts / "import_hotspot_update.sh").write_text("#!/usr/bin/env bash\n# core.fileMode=false --auto-stash\nexit ${MOCK_IMPORT_RC:-0}\n", encoding="utf-8")
+            (scripts / "status_usv_all.sh").write_text(
+                "#!/usr/bin/env bash\necho 'roscore: RUNNING'\necho 'mavlink_router: RUNNING'\necho 'usv_system: RUNNING'\n"
+                "echo 'web_port=listening'\necho \"${MOCK_ROS_NODES:-ros_nodes: ALL_OK (1/1)}\"\n",
+                encoding="utf-8",
+            )
+            (scripts / "import_hotspot_update.sh").chmod(0o755)
+            (scripts / "status_usv_all.sh").chmod(0o755)
+            subprocess.run(["git", "-C", str(pkg), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(pkg), "commit", "-m", "init"], check=True, stdout=subprocess.PIPE)
+            head_sha = subprocess.run(["git", "-C", str(pkg), "rev-parse", "HEAD"], check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout.strip()
+
+            base_env = dict(os.environ, HOME=str(root), USV_WS_DIR=str(ws), PATH=f"{bindir}:{os.environ['PATH']}")
+
+            # 1. Existing tmux session must be refused without killing
+            tmux_stub = bindir / "tmux"
+            tmux_stub.write_text("#!/usr/bin/env bash\nif [[ \"$1\" == \"has-session\" ]]; then exit 0; fi\necho unexpected_tmux_$* >&2\nexit 1\n", encoding="utf-8")
+            tmux_stub.chmod(0o755)
+            busy_res = subprocess.run(
+                ["bash", str(remote_sh), "rel.bundle", "false", "true", head_sha],
+                env=base_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=15,
+            )
+            self.assertNotEqual(busy_res.returncode, 0, busy_res.stdout)
+            self.assertIn("another deploy is already running", busy_res.stdout)
+            tmux_stub.unlink()
+
+            # 2. Healthy nohup path (no tmux) succeeds with relative bundle under $HOME
+            (root / "rel.bundle").write_text("bundle", encoding="utf-8")
+            ok_res = subprocess.run(
+                ["bash", str(remote_sh), "rel.bundle", "false", "true", head_sha],
+                env=base_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=20,
+            )
+            self.assertEqual(ok_res.returncode, 0, ok_res.stdout)
+
+            # 3. Degraded ros_nodes must fail health check
+            deg_env = dict(base_env, MOCK_ROS_NODES="ros_nodes: DEGRADED (running=1 missing=1)")
+            deg_res = subprocess.run(
+                ["bash", str(remote_sh), "rel.bundle", "false", "true", head_sha],
+                env=deg_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=20,
+            )
+            self.assertNotEqual(deg_res.returncode, 0, deg_res.stdout)
+            self.assertIn("runtime health check failed", deg_res.stdout)
 
 
 if __name__ == "__main__":

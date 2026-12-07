@@ -23,6 +23,7 @@ HOTSPOT_CHANNEL="${HOTSPOT_CHANNEL:-149}"
 HOTSPOT_ALLOW_INTERNET_IFACE="${HOTSPOT_ALLOW_INTERNET_IFACE:-false}"
 USV_BOOT_WAIT_SECONDS="${USV_BOOT_WAIT_SECONDS:-90}"
 USV_STRICT_SELF_CHECK="${USV_STRICT_SELF_CHECK:-true}"
+USV_KEEP_HOTSPOT_ON_BOOT_ERROR="${USV_KEEP_HOTSPOT_ON_BOOT_ERROR:-true}"
 USV_BOOT_START_NOW="${USV_BOOT_START_NOW:-false}"
 
 log() {
@@ -56,6 +57,8 @@ write_service() {
 Description=USV ROS payload and Wi-Fi hotspot boot service
 After=NetworkManager.service network-online.target
 Wants=NetworkManager.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
 Type=oneshot
@@ -78,6 +81,7 @@ Environment="HOTSPOT_CHANNEL=$HOTSPOT_CHANNEL"
 Environment="HOTSPOT_ALLOW_INTERNET_IFACE=$HOTSPOT_ALLOW_INTERNET_IFACE"
 Environment="USV_BOOT_WAIT_SECONDS=$USV_BOOT_WAIT_SECONDS"
 Environment="USV_STRICT_SELF_CHECK=$USV_STRICT_SELF_CHECK"
+Environment="USV_KEEP_HOTSPOT_ON_BOOT_ERROR=$USV_KEEP_HOTSPOT_ON_BOOT_ERROR"
 ExecStart=/usr/bin/env bash "$esc_script_dir/usv_boot_start.sh"
 ExecStop=/usr/bin/env bash "$esc_script_dir/usv_boot_stop.sh"
 TimeoutStartSec=180
