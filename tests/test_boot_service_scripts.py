@@ -1,8 +1,9 @@
-import unittest
 import os
-import subprocess
+import shutil
 import stat
+import subprocess
 import tempfile
+import unittest
 from pathlib import Path
 
 
@@ -24,7 +25,10 @@ class BootServiceScriptTests(unittest.TestCase):
         self.assertTrue(path.exists(), f"missing script: {path}")
         text = path.read_text(encoding="utf-8")
         self.assertTrue(text.startswith("#!/usr/bin/env bash"), f"{name} must use bash shebang")
-        self.assertIn("set -euo pipefail", text)
+        self.assertTrue(
+            "set -euo pipefail" in text or "set -Eeuo pipefail" in text,
+            f"{name} must enable strict bash error handling",
+        )
         return text
 
     def test_install_script_writes_systemd_unit_with_start_stop_and_user_env(self):
@@ -48,6 +52,14 @@ class BootServiceScriptTests(unittest.TestCase):
         self.assertIn("HOTSPOT_BAND=", text)
         self.assertIn("HOTSPOT_CHANNEL=", text)
         self.assertIn('USV_BOOT_START_NOW="${USV_BOOT_START_NOW:-false}"', text)
+        self.assertIn('USV_KEEP_HOTSPOT_ON_BOOT_ERROR="${USV_KEEP_HOTSPOT_ON_BOOT_ERROR:-true}"', text)
+        self.assertIn('USV_STOP_HOTSPOT="${USV_STOP_HOTSPOT:-false}"', text)
+        self.assertIn('Environment="USV_KEEP_HOTSPOT_ON_BOOT_ERROR=$USV_KEEP_HOTSPOT_ON_BOOT_ERROR"', text)
+        self.assertIn('Environment="USV_STOP_HOTSPOT=$USV_STOP_HOTSPOT"', text)
+        self.assertIn("StartLimitIntervalSec=900", text)
+        self.assertIn("StartLimitBurst=3", text)
+        self.assertIn("TimeoutStartSec=270", text)
+        self.assertIn("systemd_major_version", text)
         self.assertIn('systemctl enable "$SERVICE_NAME"', text)
         self.assertIn('systemctl reset-failed "$SERVICE_NAME"', text)
         self.assertIn('systemctl start "$SERVICE_NAME"', text)
@@ -83,8 +95,10 @@ class BootServiceScriptTests(unittest.TestCase):
         text = self._read_script("usv_boot_stop.sh")
 
         self.assertIn('USV_ENABLE_HOTSPOT="${USV_ENABLE_HOTSPOT:-false}"', text)
+        self.assertIn('USV_STOP_HOTSPOT="${USV_STOP_HOTSPOT:-false}"', text)
         self.assertIn("is_hotspot_enabled", text)
         self.assertIn("skip hotspot stop: disabled", text)
+        self.assertIn("preserving hotspot on boot stop", text)
 
     def test_setup_hotspot_does_not_take_default_route(self):
         text = self._read_script("setup_hotspot.sh")
@@ -285,6 +299,204 @@ exit 1
         self.assertIn("systemctl disable --now", text)
         self.assertIn("/etc/systemd/system/usv-boot.service", text)
         self.assertIn("systemctl daemon-reload", text)
+
+    def test_boot_start_preserves_hotspot_on_boot_error_by_default(self):
+        text = self._read_script("usv_boot_start.sh")
+
+        self.assertIn('USV_KEEP_HOTSPOT_ON_BOOT_ERROR="${USV_KEEP_HOTSPOT_ON_BOOT_ERROR:-true}"', text)
+        self.assertIn("preserving hotspot after boot error for wireless recovery", text)
+        self.assertIn("should_keep_hotspot_on_boot_error", text)
+        cleanup_start = text.index("cleanup_on_error()")
+        cleanup_end = text.index("main()", cleanup_start)
+        cleanup_body = text[cleanup_start:cleanup_end]
+        self.assertIn("if should_keep_hotspot_on_boot_error; then", cleanup_body)
+        self.assertIn('STARTED_ROS="true"', text[text.index("main()"):text.index("start_usv_all.sh")])
+
+    def test_stop_hotspot_defaults_to_wlan1(self):
+        text = self._read_script("stop_hotspot.sh")
+
+        self.assertIn('INTERFACE="${HOTSPOT_IFACE:-wlan1}"', text)
+        self.assertNotIn('INTERFACE="${HOTSPOT_IFACE:-wlan0}"', text)
+
+    def test_testing_doc_reflects_hotspot_retention_default(self):
+        testing_doc = (REPO_ROOT / "TESTING.md").read_text(encoding="utf-8")
+
+        self.assertNotIn("自检失败后热点也没了", testing_doc)
+        self.assertIn("USV_KEEP_HOTSPOT_ON_BOOT_ERROR=true", testing_doc)
+        self.assertIn("USV_KEEP_HOTSPOT_ON_BOOT_ERROR=false", testing_doc)
+
+
+@unittest.skipUnless(
+    os.name == "posix" and shutil.which("bash"),
+    "requires Bash on Linux/WSL",
+)
+class BootServiceBehaviorTests(unittest.TestCase):
+    def _setup_sandbox(self, hotspot_already_ready=False, start_fail=True):
+        tmp = tempfile.TemporaryDirectory(prefix="usv-boot-beh-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        scripts = root / "ws/src/usv_ros/scripts"
+        scripts.mkdir(parents=True)
+        bindir = root / "bin"
+        bindir.mkdir()
+        events = root / "events.log"
+
+        for name in ("usv_boot_start.sh", "common_env.sh"):
+            text = (SCRIPTS_DIR / name).read_text(encoding="utf-8")
+            text = text.replace("/etc/default/usv-ros-router", str(root / "router.env"))
+            (scripts / name).write_text(text, encoding="utf-8")
+
+        def write_exe(path, body):
+            path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+            path.chmod(0o755)
+
+        write_exe(bindir / "id", "if [[ \"${1:-}\" == \"-u\" ]]; then echo 0; else echo root; fi\n")
+        write_exe(bindir / "runuser", "shift 2\nshift\nexec \"$@\"\n")
+        write_exe(bindir / "mavlink-routerd", "exit 0\n")
+        if hotspot_already_ready:
+            write_exe(
+                bindir / "nmcli",
+                'if [[ "$*" == *"con show --active"* ]]; then echo "uuid-ap-1:USV_AP:wlan1:802-11-wireless"; exit 0; fi\n'
+                'if [[ "$*" == *"802-11-wireless.ssid"* ]]; then echo "USV_Control"; exit 0; fi\n'
+                'if [[ "$*" == *"802-11-wireless.mode"* ]]; then echo "ap"; exit 0; fi\n'
+                'if [[ "$*" == *"802-11-wireless.band"* ]]; then echo "a"; exit 0; fi\n'
+                'if [[ "$*" == *"802-11-wireless.channel"* ]]; then echo "149"; exit 0; fi\n'
+                'if [[ "$*" == *"802-11-wireless-security.psk"* ]]; then echo "12345678"; exit 0; fi\n'
+                "exit 0\n",
+            )
+            write_exe(bindir / "ip", 'if [[ "$*" == *"-4 addr show wlan1"* ]]; then echo "inet 10.42.0.1/24"; fi\nexit 0\n')
+        else:
+            write_exe(bindir / "nmcli", "exit 0\n")
+            write_exe(bindir / "ip", 'if [[ "$*" == *"-4 addr show wlan1"* ]]; then echo "inet 10.42.0.1/24"; fi\nexit 0\n')
+
+        write_exe(scripts / "setup_hotspot.sh", f"echo setup_hotspot >> '{events}'\n")
+        write_exe(scripts / "stop_hotspot.sh", f"echo stop_hotspot >> '{events}'\n")
+        write_exe(scripts / "stop_usv_all.sh", f"echo stop_usv >> '{events}'\n")
+        write_exe(
+            scripts / "start_usv_all.sh",
+            f"echo start_usv >> '{events}'\nexit {1 if start_fail else 0}\n",
+        )
+        write_exe(
+            scripts / "status_usv_all.sh",
+            "echo 'roscore: RUNNING'\necho 'mavlink_router: RUNNING'\necho 'usv_system: RUNNING'\n"
+            "echo 'conn=active ip=assigned web_port=listening'\necho 'ros_nodes: ALL_OK (1/1)'\n"
+            "echo 'mavros_link: CONNECTED'\n",
+        )
+        return root, scripts, bindir, events
+
+    def test_partial_start_failure_stops_ros_and_preserves_hotspot_case_insensitive(self):
+        for keep_val in ("true", "TRUE"):
+            root, scripts, bindir, events = self._setup_sandbox(hotspot_already_ready=False, start_fail=True)
+            env = dict(
+                os.environ,
+                PATH=f"{bindir}:{os.environ['PATH']}",
+                USV_ENABLE_HOTSPOT="true",
+                USV_RUN_USER="root",
+                INTERNET_IFACE="",
+                USV_KEEP_HOTSPOT_ON_BOOT_ERROR=keep_val,
+                USV_BOOT_WAIT_SECONDS="2",
+            )
+            res = subprocess.run(
+                ["bash", str(scripts / "usv_boot_start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            ev = events.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(ev, ["setup_hotspot", "start_usv", "stop_usv"], f"keep={keep_val}: {ev}")
+
+    def test_boot_error_stops_hotspot_when_keep_is_false(self):
+        root, scripts, bindir, events = self._setup_sandbox(hotspot_already_ready=False, start_fail=True)
+        env = dict(
+            os.environ,
+            PATH=f"{bindir}:{os.environ['PATH']}",
+            USV_ENABLE_HOTSPOT="true",
+            USV_RUN_USER="root",
+            INTERNET_IFACE="",
+            USV_KEEP_HOTSPOT_ON_BOOT_ERROR="false",
+            USV_BOOT_WAIT_SECONDS="2",
+        )
+        res = subprocess.run(
+            ["bash", str(scripts / "usv_boot_start.sh")],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        ev = events.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(ev, ["setup_hotspot", "start_usv", "stop_usv", "stop_hotspot"])
+
+    def test_retry_reuses_ready_hotspot_without_disconnecting(self):
+        root, scripts, bindir, events = self._setup_sandbox(hotspot_already_ready=True, start_fail=False)
+        env = dict(
+            os.environ,
+            PATH=f"{bindir}:{os.environ['PATH']}",
+            USV_ENABLE_HOTSPOT="true",
+            USV_RUN_USER="root",
+            INTERNET_IFACE="",
+            USV_BOOT_WAIT_SECONDS="2",
+        )
+        res = subprocess.run(
+            ["bash", str(scripts / "usv_boot_start.sh")],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout)
+        ev = events.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(ev, ["start_usv"])
+        self.assertIn("reusing without disconnect", res.stdout)
+
+    def test_boot_start_traps_term_int_and_hotspot_runs_before_routerd(self):
+        text = self._read_script("usv_boot_start.sh")
+        self.assertIn("trap cleanup_on_error ERR", text)
+        self.assertIn("cleanup_on_error 143", text)
+        self.assertIn("cleanup_on_error 130", text)
+        self.assertIn("set +e", text[text.index("cleanup_on_error()"):text.index("main()")])
+        main_body = text[text.index("main()"):]
+        self.assertLess(main_body.index("setup_hotspot.sh"), main_body.index('require_command "$MAVLINK_ROUTERD_BIN"'))
+
+    def test_boot_stop_preserves_hotspot_by_default_and_stops_when_explicit(self):
+        root, scripts, bindir, events = self._setup_sandbox(hotspot_already_ready=True, start_fail=False)
+        boot_stop_text = (SCRIPTS_DIR / "usv_boot_stop.sh").read_text(encoding="utf-8")
+        (scripts / "usv_boot_stop.sh").write_text(boot_stop_text, encoding="utf-8")
+
+        base_env = dict(
+            os.environ,
+            PATH=f"{bindir}:{os.environ['PATH']}",
+            USV_ENABLE_HOTSPOT="true",
+            USV_RUN_USER="root",
+        )
+        keep_res = subprocess.run(
+            ["bash", str(scripts / "usv_boot_stop.sh")],
+            env=base_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(keep_res.returncode, 0, keep_res.stdout)
+        self.assertEqual(events.read_text(encoding="utf-8").splitlines(), ["stop_usv"])
+
+        events.write_text("", encoding="utf-8")
+        stop_env = dict(base_env, USV_STOP_HOTSPOT="true")
+        stop_res = subprocess.run(
+            ["bash", str(scripts / "usv_boot_stop.sh")],
+            env=stop_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(stop_res.returncode, 0, stop_res.stdout)
+        self.assertEqual(events.read_text(encoding="utf-8").splitlines(), ["stop_usv", "stop_hotspot"])
 
 
 if __name__ == "__main__":

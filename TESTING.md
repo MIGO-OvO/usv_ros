@@ -1,6 +1,6 @@
 # USV ROS 系统测试与现场排障手册
 
-Updated: 2026-06-03
+Updated: 2026-12-07
 
 关键词：Jetson Nano、ROS Noetic、systemd、开机自启、热点、MAVROS、mavlink-routerd、QGC、泵控、分光计、航点采样。
 
@@ -112,6 +112,7 @@ ssh -N -L 5000:127.0.0.1:5000 jetson@<Jetson_IP>
 | `WEB_PORT` | `5000` | Web 服务端口 |
 | `USV_BOOT_WAIT_SECONDS` | `90` | 热点/Web 等待超时 |
 | `USV_STRICT_SELF_CHECK` | `true` | 要求预期 ROS 节点已注册。MAVROS 连接状态由自检单独报告 |
+| `USV_KEEP_HOTSPOT_ON_BOOT_ERROR` | `true` | 启动或自检失败时保留已拉起的船载热点以便无线 SSH 排查；由 `install_boot_service.sh` 写入 systemd `Environment=` |
 
 无 Pixhawk、台架无飞控、只想验证热点/Web 时，先放宽严格自检：
 
@@ -163,7 +164,7 @@ tail -f ~/usv_ws/.usv_run/logs/boot_check.log
 # 重启上电服务链路
 sudo systemctl restart usv-boot.service
 
-# 停止服务链路：先停 ROS，再停热点
+# 停止服务链路：默认保留船载热点（显式设置 USV_STOP_HOTSPOT=true 后连同热点一起停止）
 sudo systemctl stop usv-boot.service
 
 # 查看生成的 unit 文件
@@ -182,7 +183,7 @@ sudo ./src/usv_ros/scripts/uninstall_boot_service.sh
 | Web 端口未监听 | `tail -f .usv_run/logs/usv_system.log` | Flask 依赖缺失、5000 端口被占、节点启动失败 |
 | `ros_nodes` 非 `ALL_OK` | `rosnode list` + `usv_system.log` | Python 依赖、launch 参数、节点初始化失败 |
 | `mavros_link: DISCONNECTED` | `mavlink_router.log` + `/mavros/state` | 飞控未上电、TELEM2 接线/参数错误、router 未连串口 |
-| 自检失败后热点也没了 | `boot_check.log` | 启动失败触发清理逻辑，需修复原因后 `systemctl restart` |
+| 自检失败或热点失联 | `boot_check.log` + `nmcli dev status` | `usv_boot_start.sh` 默认设置 `USV_KEEP_HOTSPOT_ON_BOOT_ERROR=true`，启动或自检失败时保留已拉起的船载热点以便无线 SSH 排查；仅当显式设置 `USV_KEEP_HOTSPOT_ON_BOOT_ERROR=false` 或热点本身拉起失败时才会关闭/无热点，修复后 `systemctl restart` |
 
 <a id="script-cheatsheet"></a>
 

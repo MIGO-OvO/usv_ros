@@ -8,6 +8,7 @@ source "$SCRIPT_DIR/common_env.sh"
 SERVICE_NAME="${SERVICE_NAME:-usv-boot.service}"
 USV_RUN_USER="${USV_RUN_USER:-${SUDO_USER:-$(id -un)}}"
 USV_ENABLE_HOTSPOT="${USV_ENABLE_HOTSPOT:-false}"
+USV_STOP_HOTSPOT="${USV_STOP_HOTSPOT:-false}"
 BOOT_CHECK_LOG_FILE="${BOOT_CHECK_LOG_FILE:-$LOG_DIR/boot_check.log}"
 
 prepare_boot_log() {
@@ -52,6 +53,8 @@ main() {
 
     if ! is_hotspot_enabled; then
         log_boot "skip hotspot stop: disabled"
+    elif [[ "${USV_STOP_HOTSPOT,,}" != "true" ]]; then
+        log_boot "preserving hotspot on boot stop (set USV_STOP_HOTSPOT=true to stop hotspot)"
     elif [[ "$(id -u)" -eq 0 ]]; then
         bash "$SCRIPT_DIR/stop_hotspot.sh" | tee -a "$BOOT_CHECK_LOG_FILE" || true
     else

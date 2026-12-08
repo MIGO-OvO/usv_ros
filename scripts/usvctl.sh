@@ -37,7 +37,7 @@ Usage:
   usvhotspot on|off|status [ssid] [password]
   usvaddr
   usvupdate
-  usvimport [bundle_path] [--build] [--restart]
+  usvimport [bundle_path] [--build] [--restart] [--auto-stash] [--allow-dirty]
   usvbuild [catkin_make args...]
   usvdeploy [roslaunch args...]
   usvlogs pack [name] [--count 3] | usage | clean [--apply] | auto on|off|status

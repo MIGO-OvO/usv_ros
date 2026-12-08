@@ -295,6 +295,179 @@ deploy_system test_arg:=value
         self.assertEqual((self.root / "deploy.events").read_text(), "stop\nchmod\nbuild\nstart test_arg:=value\n")
         self.assertEqual(self._git(self.repo, "show", "refs/stash:scripts/mavlink_trigger_node.py"), "local trigger")
 
+    def _prepare_hotspot_import(self):
+        self._write(
+            self.upstream,
+            "scripts/import_hotspot_update.sh",
+            (SCRIPTS_DIR / "import_hotspot_update.sh").read_text(encoding="utf-8"),
+        )
+        self._commit(self.upstream, "add hotspot import script")
+        self._git(self.upstream, "push", "origin", "main")
+        self._git(self.repo, "pull", "--ff-only")
+        self._push_update()
+        bundle = self.root / "update.bundle"
+        self._git(self.upstream, "bundle", "create", str(bundle), "HEAD")
+        return bundle
+
+    def test_hotspot_import_ignores_mode_only_changes(self):
+        bundle = self._prepare_hotspot_import()
+        self._git(self.repo, "config", "core.fileMode", "true")
+        (self.repo / "scripts/mavlink_trigger_node.py").chmod(0o755)
+
+        result = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bundle)],
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self._git(self.repo, "rev-parse", "HEAD"), self._git(self.upstream, "rev-parse", "HEAD"))
+        self.assertEqual((self.repo / "scripts/mavlink_trigger_node.py").read_text(), "latest remote code\n")
+
+    def test_hotspot_import_refuses_dirty_repo_without_auto_stash(self):
+        bundle = self._prepare_hotspot_import()
+        original_head = self._git(self.repo, "rev-parse", "HEAD")
+        self._write(self.repo, "scripts/mavlink_trigger_node.py", "local dirty trigger\n")
+        self._write(self.repo, "local_notes.txt", "untracked\n")
+
+        result = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bundle)],
+            check=False,
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("--auto-stash", result.stdout)
+        self.assertEqual(self._git(self.repo, "rev-parse", "HEAD"), original_head)
+        self.assertEqual(self._git(self.repo, "stash", "list"), "")
+
+    def test_hotspot_import_auto_stash_backs_up_changes_and_updates(self):
+        bundle = self._prepare_hotspot_import()
+        self._write(self.repo, "scripts/mavlink_trigger_node.py", "local dirty trigger\n")
+        self._write(self.repo, "local_notes.txt", "untracked\n")
+
+        result = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bundle), "--auto-stash"],
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self._git(self.repo, "rev-parse", "HEAD"), self._git(self.upstream, "rev-parse", "HEAD"))
+        self.assertEqual((self.repo / "scripts/mavlink_trigger_node.py").read_text(), "latest remote code\n")
+        self.assertEqual(self._git(self.repo, "show", "refs/stash:scripts/mavlink_trigger_node.py"), "local dirty trigger")
+        self.assertEqual(self._git(self.repo, "show", "refs/stash^3:local_notes.txt"), "untracked")
+
+    def test_hotspot_import_invalid_bundle_fails_before_stopping_running_system(self):
+        self._prepare_hotspot_import()
+        events = self.root / "import.events"
+        self._write(
+            self.repo,
+            "scripts/stop_usv_all.sh",
+            f"#!/usr/bin/env bash\nprintf 'stop\\n' >> '{events}'\n",
+        )
+        bad_bundle = self.root / "corrupt.bundle"
+        bad_bundle.write_text("not a valid git bundle\n", encoding="utf-8")
+
+        result = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bad_bundle), "--restart"],
+            check=False,
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(events.exists(), "corrupt bundle must not stop running system")
+
+    def test_hotspot_import_dirty_repo_and_non_ff_fail_before_stopping(self):
+        bundle = self._prepare_hotspot_import()
+        events = self.root / "precheck.events"
+        self._write(
+            self.repo,
+            "scripts/stop_usv_all.sh",
+            f"#!/usr/bin/env bash\nprintf 'stop\\n' >> '{events}'\n",
+        )
+        self._write(self.repo, "scripts/mavlink_trigger_node.py", "local dirty trigger\n")
+
+        dirty_res = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bundle), "--restart"],
+            check=False,
+        )
+        self.assertNotEqual(dirty_res.returncode, 0, dirty_res.stdout)
+        self.assertFalse(events.exists(), "dirty repo without --auto-stash must not stop running system")
+
+        self._git(self.repo, "checkout", "--", "scripts/mavlink_trigger_node.py")
+        self._write(self.repo, "local_diverged.txt", "diverged\n")
+        self._commit(self.repo, "diverge local branch")
+        non_ff_res = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bundle), "--restart"],
+            check=False,
+        )
+        self.assertNotEqual(non_ff_res.returncode, 0, non_ff_res.stdout)
+        self.assertIn("fast-forward", non_ff_res.stdout)
+        self.assertFalse(events.exists(), "non-ff bundle must not stop running system")
+
+    def test_hotspot_import_self_modifying_script_completes_merge_and_restart(self):
+        bundle = self._prepare_hotspot_import()
+        self._write(
+            self.upstream,
+            "scripts/stop_usv_all.sh",
+            f"#!/usr/bin/env bash\necho stop >> '{self.root / 'selfmod.events'}'\n",
+        )
+        self._write(
+            self.upstream,
+            "scripts/start_usv_all.sh",
+            f"#!/usr/bin/env bash\necho start >> '{self.root / 'selfmod.events'}'\n",
+        )
+        self._commit(self.upstream, "add stop/start stubs")
+        self._git(self.upstream, "push", "origin", "main")
+        self._git(self.repo, "pull", "--ff-only")
+        orig_script = (SCRIPTS_DIR / "import_hotspot_update.sh").read_text(encoding="utf-8")
+        padded_script = orig_script.replace(
+            "main() {",
+            "# " + ("padding_bytes_" * 30) + "\nmain() {",
+            1,
+        )
+        self._write(self.upstream, "scripts/import_hotspot_update.sh", padded_script)
+        self._commit(self.upstream, "grow import_hotspot_update.sh")
+        self._git(self.upstream, "push", "origin", "main")
+        self._git(self.upstream, "bundle", "create", str(bundle), "HEAD")
+
+        res = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bundle), "--restart"],
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertEqual(self._git(self.repo, "rev-parse", "HEAD"), self._git(self.upstream, "rev-parse", "HEAD"))
+        self.assertEqual((self.root / "selfmod.events").read_text(encoding="utf-8"), "stop\nstart\n")
+
+    def test_hotspot_import_rejects_unknown_option(self):
+        bundle = self._prepare_hotspot_import()
+        res = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bundle), "--allow-dirty-typo"],
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("unknown option", res.stdout)
+
+    def test_hotspot_import_rejects_unfinished_merge_and_uses_full_sha_and_flock(self):
+        bundle = self._prepare_hotspot_import()
+        full_before = self._git(self.repo, "rev-parse", "HEAD")
+        git_dir = Path(self._git(self.repo, "rev-parse", "--git-dir"))
+        if not git_dir.is_absolute():
+            git_dir = self.repo / git_dir
+        (git_dir / "MERGE_HEAD").write_text(full_before + "\n", encoding="utf-8")
+        res_merge = self._run(
+            ["bash", str(self.repo / "scripts/import_hotspot_update.sh"), str(bundle), "--restart"],
+            check=False,
+        )
+        self.assertNotEqual(res_merge.returncode, 0, res_merge.stdout)
+        self.assertIn("unfinished git operation", res_merge.stdout)
+        (git_dir / "MERGE_HEAD").unlink()
+
+        import_text = (SCRIPTS_DIR / "import_hotspot_update.sh").read_text(encoding="utf-8")
+        self.assertIn("BEFORE_HEAD_FULL", import_text)
+        self.assertIn("flock -n 9", import_text)
+        self.assertIn("9>&-", import_text)
+        # Lock must be acquired before git bundle verify and released after start_usv_all.sh
+        self.assertLess(import_text.index("flock -n 9"), import_text.index("git -C \"$PKG_DIR\" bundle verify"))
+        self.assertLess(import_text.index("start_usv_all.sh"), import_text.index("release_lock\n\n    local AFTER_HEAD"))
+
 
 if __name__ == "__main__":
     unittest.main()
