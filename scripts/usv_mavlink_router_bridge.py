@@ -122,6 +122,10 @@ class USVMavlinkRouterBridge(object):
         self._fcu_seen = False
         self._fcu_probe = None
         self._last_fcu_roundtrip_at = None
+        self._mission_state_complete = False
+        self._last_mission_seq = None
+        self._last_mission_state = None
+        self._last_mission_complete_statustext_at = None
         self._state_read_count = 0
         self._diag_last_report = time.monotonic()
         self._transport = None
@@ -200,6 +204,10 @@ class USVMavlinkRouterBridge(object):
         self._fcu_probe = None
         self._last_fcu_roundtrip_at = None
         self._last_heartbeat = 0.0
+        self._mission_state_complete = False
+        self._last_mission_seq = None
+        self._last_mission_state = None
+        self._last_mission_complete_statustext_at = None
         # Keep pymavlink framing/parsing; replace its swallowed TCP errors and
         # single-send write at the actual byte boundary. The loop owns recovery.
         if getattr(self._conn, 'port', None) is not None:
@@ -997,6 +1005,60 @@ class USVMavlinkRouterBridge(object):
                         and msg.tc1 > 0 and msg.ts1 == probe[0]):
                     self._last_fcu_roundtrip_at = time.monotonic()
                     self._fcu_probe = None
+                continue
+
+            if msg_type == "STATUSTEXT":
+                try:
+                    if msg.get_srcSystem() == self._sys_id and msg.get_srcComponent() == 1:
+                        raw_text = getattr(msg, "text", "")
+                        if isinstance(raw_text, bytes):
+                            raw_text = raw_text.decode("utf-8", errors="ignore")
+                        text = str(raw_text or "").rstrip("\x00").strip()
+                        if (not text.startswith("USVE1:")
+                                and " ".join(text.lower().split()) == "mission complete"):
+                            self._mission_state_complete = True
+                            self._last_mission_complete_statustext_at = time.monotonic()
+                            self._publish_fcu_command("mission_complete", {"text": text}, "fcu_mission_complete")
+                except Exception:
+                    pass
+                continue
+
+            if msg_type == "MISSION_CURRENT":
+                try:
+                    if msg.get_srcSystem() == self._sys_id and msg.get_srcComponent() == 1:
+                        m_state = int(getattr(msg, "mission_state", 0) or 0)
+                        seq = int(getattr(msg, "seq", 0) or 0)
+                        prev_state = getattr(self, "_last_mission_state", None)
+                        settled_at = getattr(self, "_last_mission_complete_statustext_at", None)
+                        if m_state == 5:
+                            if not getattr(self, "_mission_state_complete", False):
+                                self._mission_state_complete = True
+                                self._publish_fcu_command(
+                                    "mission_complete",
+                                    {"source": "mission_current", "seq": seq},
+                                    "fcu_mission_complete",
+                                )
+                        elif m_state == 3:
+                            settled_statustext = bool(
+                                settled_at is not None
+                                and (time.monotonic() - settled_at) >= 2.0
+                            )
+                            restarted = bool(
+                                getattr(self, "_mission_state_complete", False)
+                                and (prev_state in (5, 2) or settled_statustext)
+                            )
+                            if restarted:
+                                self._mission_state_complete = False
+                                self._last_mission_complete_statustext_at = None
+                                self._publish_fcu_command(
+                                    "mission_restarted",
+                                    {"source": "mission_current", "seq": seq},
+                                    "fcu_mission_restarted",
+                                )
+                        self._last_mission_seq = seq
+                        self._last_mission_state = m_state
+                except Exception:
+                    pass
                 continue
 
             # RADIO_STATUS: 电台链路质量数据

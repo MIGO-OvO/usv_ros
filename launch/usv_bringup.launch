@@ -50,6 +50,7 @@
     <!-- Legacy argument accepted for compatibility; sampling no longer requires GPS. -->
     <arg name="survey_require_gps" default="false" />
     <arg name="survey_max_position_age_s" default="2.0" />
+    <arg name="survey_continuous_mode" default="true" />
     <arg name="sampling_max_position_age_s" default="2.0" />
     <arg name="enable_mavros" default="true" />
     <arg name="mavros_fcu_url" default="udp://127.0.0.1:14550@" />
@@ -146,6 +147,7 @@
         <param name="survey_max_speed_mps" value="$(arg survey_max_speed_mps)" />
         <param name="survey_require_valid_spectrometer" value="$(arg survey_require_valid_spectrometer)" />
         <param name="survey_max_position_age_s" value="$(arg survey_max_position_age_s)" />
+        <param name="survey_continuous_mode" value="$(arg survey_continuous_mode)" />
         <param name="sampling_max_position_age_s" value="$(arg sampling_max_position_age_s)" />
         <param name="source_system_id" value="$(arg mavlink_source_system)" />
         <param name="source_component_id" value="$(arg mavlink_source_component)" />

@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Mapping, Optional
 
-from .models import make_window, normalize_gps_payload, normalize_manual_result, safe_id
+from .models import _finite_float, coerce_received_at_ms, make_window, normalize_gps_payload, normalize_manual_result, safe_id
 from .summary import SpectrometerSummaryBuilder
 from .downsampling import MinMaxSeries
 
@@ -20,7 +21,58 @@ class SampleRecordingStorage(object):
         self._fsync_interval_s = max(0.0, float(fsync_interval_s))
         self._last_fsync_at = {}
         self._raw_file_handles = {}
+        self._last_raw_received_ms = {}
+        self._last_track_received_ms = {}
+        self._mission_clock_offset_ms = {}
         self._write_lock = threading.RLock()
+
+    def _resolve_mission_timestamp_ms(
+        self,
+        mission_key: str,
+        payload: Mapping[str, object],
+        min_ms: Optional[float] = None,
+    ) -> Optional[int]:
+        mono_ms = _finite_float(payload.get("monotonic_ms"))
+        if mono_ms is not None:
+            offset = self._mission_clock_offset_ms.get(mission_key)
+            if offset is None:
+                wall_ms = coerce_received_at_ms(payload.get("received_at_ms"), payload.get("received_at"))
+                if wall_ms is None:
+                    wall_ms = int(round(time.time() * 1000.0))
+                offset = float(wall_ms) - mono_ms
+                self._mission_clock_offset_ms[mission_key] = offset
+            anchored = int(round(offset + mono_ms))
+            if min_ms is not None and anchored < min_ms:
+                anchored = int(round(min_ms))
+            return anchored
+        return coerce_received_at_ms(
+            payload.get("received_at_ms"),
+            payload.get("received_at"),
+            min_ms=min_ms,
+        )
+
+    def anchor_mission_clock(
+        self,
+        mission_id: object,
+        wall_time_ms: Optional[float] = None,
+        monotonic_ms: Optional[float] = None,
+    ) -> float:
+        mission_key = str(mission_id or "")
+        with self._write_lock:
+            existing = self._mission_clock_offset_ms.get(mission_key)
+            if existing is not None:
+                return existing
+            if wall_time_ms is None or not math.isfinite(float(wall_time_ms)):
+                wall_ms = float(round(time.time() * 1000.0))
+            else:
+                wall_ms = float(wall_time_ms)
+            if monotonic_ms is None or not math.isfinite(float(monotonic_ms)):
+                mono_ms = time.monotonic() * 1000.0
+            else:
+                mono_ms = float(monotonic_ms)
+            offset = wall_ms - mono_ms
+            self._mission_clock_offset_ms[mission_key] = offset
+            return offset
 
     def close(self) -> None:
         """Flush and close any still-open raw files (primarily for orderly service shutdown)."""
@@ -38,6 +90,9 @@ class SampleRecordingStorage(object):
                         pass
                     self._last_fsync_at.pop(path, None)
             self._raw_file_handles.clear()
+            self._last_raw_received_ms.clear()
+            self._last_track_received_ms.clear()
+            self._mission_clock_offset_ms.clear()
 
     def __del__(self):
         try:
@@ -122,9 +177,21 @@ class SampleRecordingStorage(object):
         if not raw_file:
             raise ValueError("sample window has no raw_file")
         path = self._raw_abspath(str(raw_file))
+        frame_data = dict(frame)
         with self._write_lock:
+            if window.get("state") == "closed":
+                raise ValueError("sample record already closed")
+            mission_key = str(window.get("mission_id") or "")
+            raw_ms = self._resolve_mission_timestamp_ms(
+                mission_key,
+                frame_data,
+                min_ms=self._last_raw_received_ms.get(sample_id),
+            )
+            if raw_ms is not None:
+                self._last_raw_received_ms[sample_id] = raw_ms
+                frame_data["received_at_ms"] = int(raw_ms)
             file_obj = self._open_raw_file(path)
-            file_obj.write(json.dumps(dict(frame), ensure_ascii=False, separators=(",", ":")) + "\n")
+            file_obj.write(json.dumps(frame_data, ensure_ascii=False, separators=(",", ":")) + "\n")
             # 让进行中的窗口也能被读取；持久化屏障仍按间隔执行，避免每帧 fsync。
             file_obj.flush()
             now = time.monotonic()
@@ -133,7 +200,7 @@ class SampleRecordingStorage(object):
                 os.fsync(file_obj.fileno())
                 self._last_fsync_at[path] = now
             builder = self._builders.setdefault(sample_id, SpectrometerSummaryBuilder())
-            builder.add_frame(frame)
+            builder.add_frame(frame_data)
             measurement = window.get('spectrometer', {}).get('measurement')
             window["spectrometer"] = builder.to_dict(str(raw_file), self._duration_s(window))
             if measurement is not None:
@@ -189,6 +256,7 @@ class SampleRecordingStorage(object):
             window["gps_latest"] = gps or window.get("gps_latest")
             raw_file = window.get("spectrometer", {}).get("raw_file") if isinstance(window.get("spectrometer"), dict) else None
             self._force_sync_raw_file(raw_file)
+            self._last_raw_received_ms.pop(window.get("sample_id"), None)
             builder = self._builders.pop(window.get("sample_id"), None)
             if builder is None:
                 builder = SpectrometerSummaryBuilder()
@@ -226,6 +294,62 @@ class SampleRecordingStorage(object):
                 break
             frames.append(frame)
         return frames
+
+    def _track_relpath(self, mission_id: object) -> str:
+        mission = safe_id(mission_id, "mission")
+        if mission != str(mission_id):
+            raise ValueError("unsafe mission_id")
+        return os.path.join("raw", mission, "gnss_track.jsonl").replace(os.sep, "/")
+
+    def track_abspath(self, mission_id: object) -> str:
+        return self._raw_abspath(self._track_relpath(mission_id))
+
+    def append_track_points(self, mission_id: object, points: list[Mapping[str, object]]) -> None:
+        if not points:
+            return
+        path = self.track_abspath(mission_id)
+        mission_key = str(mission_id)
+        with self._write_lock:
+            file_obj = self._open_raw_file(path)
+            last_ms = self._last_track_received_ms.get(mission_key)
+            for point in points:
+                point_data = dict(point)
+                clamped_ms = self._resolve_mission_timestamp_ms(
+                    mission_key,
+                    point_data,
+                    min_ms=last_ms,
+                )
+                if clamped_ms is not None:
+                    last_ms = clamped_ms
+                    point_data["received_at_ms"] = int(clamped_ms)
+                file_obj.write(json.dumps(point_data, ensure_ascii=False, separators=(",", ":")) + "\n")
+            if last_ms is not None:
+                self._last_track_received_ms[mission_key] = last_ms
+            file_obj.flush()
+            now = time.monotonic()
+            last_fsync_at = self._last_fsync_at.get(path)
+            if last_fsync_at is None or now - last_fsync_at >= self._fsync_interval_s:
+                os.fsync(file_obj.fileno())
+                self._last_fsync_at[path] = now
+
+    def append_track_point(self, mission_id: object, point: Mapping[str, object]) -> None:
+        self.append_track_points(mission_id, [point])
+
+    def sync_track_file(self, mission_id: object) -> None:
+        mission_key = str(mission_id)
+        with self._write_lock:
+            self._force_sync_raw_file(self._track_relpath(mission_id))
+            self._last_track_received_ms.pop(mission_key, None)
+            self._mission_clock_offset_ms.pop(mission_key, None)
+
+    def iter_track_points(self, mission_id: object):
+        path = self.track_abspath(mission_id)
+        if not os.path.exists(path):
+            return
+        with open(path, "r", encoding="utf-8") as file_obj:
+            for line in file_obj:
+                if line.strip():
+                    yield json.loads(line)
 
     def iter_raw_frames(self, mission_id: object, sample_id: object):
         path = self._raw_read_path(mission_id, sample_id)

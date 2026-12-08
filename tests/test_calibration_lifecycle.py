@@ -35,6 +35,8 @@ class CalibrationLifecycleTests(unittest.TestCase):
             self.node._on_text_received('PIDPARAM:0.14,0.015,0.06,1,8')
         elif command == 'STOPALL':
             self.node._on_text_received('STOPALL_OK')
+        elif command == 'PUMP:OFF':
+            self.node._on_text_received('PUMP_OK:OFF')
         elif re.match(r'[XYZA]E[FB]R', command):
             for axis, direction, delta in re.findall(r'([XYZA])E([FB])R([\d.]+)P', command):
                 self.node._on_text_received('PID_START:%s,delta=%.1f,dir=%s' % (axis, float(delta), direction))
