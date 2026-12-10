@@ -542,6 +542,8 @@ class USVMavlinkRouterBridge(object):
                 self._pending_statustexts.append(("USV: Sampling Stopped", mavutil.mavlink.MAV_SEVERITY_NOTICE))
             elif "sampling_paused" in data:
                 self._pending_statustexts.append(("USV: Sampling Paused", mavutil.mavlink.MAV_SEVERITY_NOTICE))
+            elif data == "survey_draining":
+                self._pending_statustexts.append(("USV: Survey Draining", mavutil.mavlink.MAV_SEVERITY_NOTICE))
             elif "calibrate" in data:
                 self._pending_statustexts.append(("USV: Calibrating", mavutil.mavlink.MAV_SEVERITY_NOTICE))
 

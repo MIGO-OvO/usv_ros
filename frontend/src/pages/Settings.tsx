@@ -62,10 +62,20 @@ interface MappingProfileConfig {
   survey_require_valid_spectrometer: boolean
   survey_continuous_mode: boolean
   survey_max_position_age_s: number
+  survey_reaction_lag_s: number
+  survey_tail_flush_margin_s: number
+  survey_tail_flush_rpm: number
 }
 
 type PollutionMetricOptionalNumberKey = 'wavelength_nm' | 'min_valid' | 'max_valid' | 'lod' | 'loq'
-type MappingProfileNumberKey = 'survey_min_distance_m' | 'survey_min_speed_mps' | 'survey_max_speed_mps' | 'survey_max_position_age_s'
+type MappingProfileNumberKey =
+  | 'survey_min_distance_m'
+  | 'survey_min_speed_mps'
+  | 'survey_max_speed_mps'
+  | 'survey_max_position_age_s'
+  | 'survey_reaction_lag_s'
+  | 'survey_tail_flush_margin_s'
+  | 'survey_tail_flush_rpm'
 
 const DEFAULT_HW: HardwareConfig = {
   pump_serial_port: '/dev/ttyUSB0',
@@ -111,6 +121,9 @@ const DEFAULT_MAPPING_PROFILE: MappingProfileConfig = {
   survey_require_valid_spectrometer: true,
   survey_continuous_mode: true,
   survey_max_position_age_s: 5.0,
+  survey_reaction_lag_s: 0.0,
+  survey_tail_flush_margin_s: 5.0,
+  survey_tail_flush_rpm: 0.0,
 }
 
 const parseOptionalMetricNumber = (value: string): number | null => {
@@ -499,6 +512,18 @@ export default function Settings() {
                     <div className="space-y-2">
                         <Label>最大速度 (m/s)</Label>
                         <Input type="number" min="0" step="0.1" value={mappingProfile.survey_max_speed_mps} onChange={e => setMappingNumber('survey_max_speed_mps', e.target.value)} />
+                    </div>
+                    <div className="space-y-2">
+                        <Label>走航反应滞后时长 (s)</Label>
+                        <Input type="number" min="0" max="600" step="0.1" value={mappingProfile.survey_reaction_lag_s} onChange={e => setMappingNumber('survey_reaction_lag_s', e.target.value)} />
+                    </div>
+                    <div className="space-y-2">
+                        <Label>收尾推送额外裕量 (s)</Label>
+                        <Input type="number" min="0" max="120" step="0.1" value={mappingProfile.survey_tail_flush_margin_s} onChange={e => setMappingNumber('survey_tail_flush_margin_s', e.target.value)} />
+                    </div>
+                    <div className="space-y-2">
+                        <Label>油相推送转速 (RPM，0=沿用间隔转速)</Label>
+                        <Input type="number" min="0" max="20" step="0.1" value={mappingProfile.survey_tail_flush_rpm} onChange={e => setMappingNumber('survey_tail_flush_rpm', e.target.value)} />
                     </div>
                     <label className="flex items-center justify-between gap-3 rounded-md border bg-background/60 p-3 text-sm sm:border-0 sm:bg-transparent sm:p-0">
                         <span>

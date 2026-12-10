@@ -53,6 +53,9 @@ class AutomationEngine(object):
         self.log = log_func or self._default_log
         self.on_step_command = None  # func(step) -> bool，可选的步骤级发送钩子
         self.on_step_wait = None     # func(step) -> bool，可选的步骤完成等待钩子
+        self.on_before_oil_flush = None   # func() -> bool，循环完成后、进入油相推送前钩子
+        self.on_oil_flush_command = None  # func(command: str) -> bool，油相连续推送指令发送钩子
+        self.on_oil_flush_tick = None     # func() -> bool，油相推送期间健康/心跳轮询钩子
 
         # 步骤和循环配置
         self.steps = []
@@ -68,6 +71,10 @@ class AutomationEngine(object):
         # 状态跟踪
         self._current_step = 0
         self._current_loop = 1
+        self._drain_requested = False
+        self._drain_flush_spec = None
+        self._phase = "idle"
+        self._flush_remaining_s = 0.0
 
         # PID 完成等待机制
         self._pid_complete_event = threading.Event()
@@ -158,6 +165,10 @@ class AutomationEngine(object):
         self._failed = False
         self._last_error = None
         self._cleanup_failed = False
+        self._drain_requested = False
+        self._drain_flush_spec = None
+        self._phase = "running"
+        self._flush_remaining_s = 0.0
 
         # 重置指令生成器
         self.command_generator.reset_for_auto_mode()
@@ -285,6 +296,21 @@ class AutomationEngine(object):
         with self._lock:
             self._cleanup_failed = False
 
+    def request_drain_stop(self, oil_flush_spec=None):
+        """请求在完成当前完整循环后优雅收尾，并可选执行油相尾段推送。"""
+        with self._lock:
+            if not self._running.is_set() or not (self._thread and self._thread.is_alive()):
+                return False
+            if self._drain_requested:
+                return True
+            self._drain_requested = True
+            self._drain_flush_spec = copy.deepcopy(oil_flush_spec) if isinstance(oil_flush_spec, dict) else None
+            if self._phase == "running":
+                self._phase = "draining_loop"
+        self.log("已请求优雅收尾：等待当前循环完整结束")
+        self._update_status("draining_loop")
+        return True
+
     def get_status(self):
         """
         获取当前状态。
@@ -302,6 +328,9 @@ class AutomationEngine(object):
             "pending_motors": list(self._pending_pid_motors),
             "failed": bool(self._failed),
             "last_error": self._last_error,
+            "phase": self._phase,
+            "draining": bool(self._drain_requested),
+            "flush_remaining_s": round(float(self._flush_remaining_s), 2),
         }
 
     def _run_loop(self):
@@ -316,6 +345,10 @@ class AutomationEngine(object):
                     self._running.clear()
                     break
 
+            if (self._running.is_set() and not self._failed
+                    and self._drain_requested and self._drain_flush_spec):
+                self._execute_oil_flush(self._drain_flush_spec)
+
         except Exception as e:
             self._handle_error("执行错误: {}".format(str(e)))
         finally:
@@ -325,9 +358,91 @@ class AutomationEngine(object):
 
     def _should_continue(self):
         """判断是否应该继续执行。"""
+        if self._drain_requested:
+            return False
         if self.loop_count == 0:
             return True  # 无限循环
         return self._current_loop <= self.loop_count
+
+    def _execute_oil_flush(self, spec):
+        """在最后一个采样循环结束后，仅连续运行油相泵把尾部液滴推至检测窗。"""
+        axis = str(spec.get("axis") or "").strip().upper()
+        try:
+            rpm = float(spec.get("rpm", 0.0) or 0.0)
+            duration_s = float(spec.get("duration_s", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            self.log("油相收尾参数无效，跳过推送: {}".format(spec))
+            return
+
+        if axis not in ("X", "Y", "Z", "A") or rpm <= 0.0 or duration_s <= 0.0:
+            self.log("油相收尾参数未启用或无效，跳过推送: axis={} rpm={} duration={}".format(axis, rpm, duration_s))
+            return
+
+        # 停止上一轮残留步进输出
+        for stop_cmd in (self.command_generator.generate_pid_stop_command(),
+                         self.command_generator.generate_stop_command()):
+            if not self._running.is_set() or self._failed:
+                return
+            sent_ok = self.on_oil_flush_command(stop_cmd) if self.on_oil_flush_command else self.run_while_active(
+                lambda c=stop_cmd: self.send_command(c)
+            )
+            if not sent_ok:
+                if self._running.is_set() and not self._failed:
+                    self._handle_error("油相收尾前停止步进电机失败")
+                return
+
+        if self.on_before_oil_flush:
+            try:
+                if not self.on_before_oil_flush():
+                    if self._running.is_set() and not self._failed:
+                        self._handle_error("油相收尾前关闭进样泵失败")
+                    return
+            except Exception as exc:
+                self._handle_error("油相收尾前置清理异常: {}".format(str(exc)))
+                return
+
+        if not self._running.is_set() or self._failed:
+            return
+
+        with self._lock:
+            self._phase = "flushing_oil"
+            self._flush_remaining_s = duration_s
+        self._update_status("flushing_oil")
+
+        flush_cmd = "{}EFV{:g}JG\r\n".format(axis, rpm)
+        self.log("开始油相尾段推送: axis={} rpm={:g} duration={:.2f}s".format(axis, rpm, duration_s))
+        sent_ok = self.on_oil_flush_command(flush_cmd) if self.on_oil_flush_command else self.run_while_active(
+            lambda: self.send_command(flush_cmd)
+        )
+        if not sent_ok:
+            if self._running.is_set() and not self._failed:
+                self._handle_error("发送油相推送指令失败")
+            return
+
+        deadline = time.monotonic() + duration_s
+        last_status_at = time.monotonic()
+        while self._running.is_set() and not self._failed:
+            if self.on_oil_flush_tick:
+                try:
+                    if not self.on_oil_flush_tick():
+                        if self._running.is_set() and not self._failed:
+                            self._handle_error("油相推送期间设备或健康检查失败")
+                        return
+                except Exception as exc:
+                    self._handle_error("油相推送检查异常: {}".format(str(exc)))
+                    return
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0.0:
+                break
+            self._flush_remaining_s = remaining
+            if now - last_status_at >= 1.0:
+                last_status_at = now
+                self._update_status("flushing_oil")
+            time.sleep(min(0.05, remaining))
+
+        self._flush_remaining_s = 0.0
+        self.log("油相尾段推送完成")
 
     def _execute_loop(self):
         """执行单个循环。"""
@@ -578,6 +693,10 @@ class AutomationEngine(object):
             stopped = not self._running.is_set()
             self._running.clear()
             self._paused.clear()
+            self._phase = "idle"
+            self._drain_requested = False
+            self._drain_flush_spec = None
+            self._flush_remaining_s = 0.0
 
         if self._failed and self._last_error:
             self._update_status("failed")

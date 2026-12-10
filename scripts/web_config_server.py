@@ -163,6 +163,9 @@ DEFAULT_MAPPING_PROFILE = {
     "survey_require_valid_spectrometer": True,
     "survey_max_position_age_s": 2.0,
     "survey_continuous_mode": True,
+    "survey_reaction_lag_s": 0.0,
+    "survey_tail_flush_margin_s": 5.0,
+    "survey_tail_flush_rpm": 0.0,
 }
 SURVEY_GATE_REASON_LABELS = {
     "no_gps": "GPS unavailable",
@@ -689,6 +692,12 @@ def normalize_mapping_profile_config(config):
     if max_speed > 0.0 and max_speed < min_speed:
         max_speed = min_speed
 
+    tail_rpm = fnum("survey_tail_flush_rpm")
+    if tail_rpm > 0.0:
+        tail_rpm = max(0.1, min(20.0, tail_rpm))
+    else:
+        tail_rpm = 0.0
+
     return {
         "survey_min_distance_m": fnum("survey_min_distance_m"),
         "survey_min_speed_mps": min_speed,
@@ -702,6 +711,9 @@ def normalize_mapping_profile_config(config):
             raw.get("survey_continuous_mode", DEFAULT_MAPPING_PROFILE["survey_continuous_mode"]),
             DEFAULT_MAPPING_PROFILE["survey_continuous_mode"],
         ),
+        "survey_reaction_lag_s": min(600.0, fnum("survey_reaction_lag_s")),
+        "survey_tail_flush_margin_s": min(120.0, fnum("survey_tail_flush_margin_s")),
+        "survey_tail_flush_rpm": tail_rpm,
     }
 
 

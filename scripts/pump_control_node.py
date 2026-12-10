@@ -619,6 +619,8 @@ class PumpControlNode(object):
         self._preflight_connection = None
         self._preflight_attempt_id = None
         self._automation_injection_prepared = False
+        self._drain_stop_injection_on_flush = True
+        self._drain_requested_for_attempt = False
 
         # 指令生成器
         self.command_generator = CommandGenerator()
@@ -634,6 +636,9 @@ class PumpControlNode(object):
         self.automation_engine.on_error = self._on_automation_error
         self.automation_engine.on_step_command = self._send_automation_step
         self.automation_engine.on_step_wait = self._wait_for_automation_step
+        self.automation_engine.on_before_oil_flush = self._on_before_oil_flush
+        self.automation_engine.on_oil_flush_command = self._send_oil_flush_command
+        self.automation_engine.on_oil_flush_tick = self._check_oil_flush_active
         self.automation_engine.PID_WAIT_TIMEOUT = self.pid_wait_timeout
 
         # 自动化诊断上下文
@@ -2243,6 +2248,49 @@ class PumpControlNode(object):
         rospy.logerr("[Automation] 分光有效样本等待超时: %.1fs", timeout)
         return False
 
+    def _check_oil_flush_active(self):
+        """油相尾段推送期间检查设备连接、安全标志、owner 心跳与分光可用性。"""
+        if (not self.automation_engine.is_running()
+                or self._action_cancelled()
+                or self._stop_requested
+                or self._automation_cancel.is_set()
+                or self._controller_fault):
+            return False
+        if not self.serial_conn or not self.serial_conn.is_open:
+            return False
+        attempt = self.sampling_context.get('attempt_id')
+        if attempt and (self._owner_last_seen is None or time.monotonic() - self._owner_last_seen > 5.0):
+            self._set_terminal_reason('owner_lost')
+            self._controller_fault = 'owner_lost'
+            return False
+        if not self._real_measurement_ready(allow_recovery=True):
+            self._set_terminal_reason('spectrometer_not_ready')
+            return False
+        return True
+
+    def _send_oil_flush_command(self, command):
+        """在串行校验与串口锁保护下发送油相推送相关指令。"""
+        return self.automation_engine.run_while_active(
+            lambda: self._check_oil_flush_active() and self.send_command(command)
+        )
+
+    def _on_before_oil_flush(self):
+        """进入油相尾段推送前停止外部 PWM 进样泵（若本轮走航拥有或允许停泵）。"""
+        if not self._drain_stop_injection_on_flush:
+            return True
+        while True:
+            if not self._check_oil_flush_active():
+                return False
+            if self._control_lock.acquire(timeout=0.05):
+                try:
+                    if not self._check_oil_flush_active():
+                        return False
+                    with self.serial_lock:
+                        self._clear_mission_injection_session_locked()
+                    return bool(self._confirm_injection_pump_stopped())
+                finally:
+                    self._control_lock.release()
+
 
     def _wait_for_automation_step(self, step):
         """等待自动化步骤实际完成。"""
@@ -3407,11 +3455,17 @@ class PumpControlNode(object):
         # These clients run on the same Jetson, where monotonic is shared
         # across processes. Preserve the original admission time across RPC
         # waits; an old RPC arriving after STOP must not become a new action.
-        if action not in ('manual_stop_all', 'automation_cleanup', 'injection_off', 'spectrometer_stop', 'mission_injection_stop'):
+        if action not in ('manual_stop_all', 'automation_cleanup', 'automation_drain', 'injection_off', 'spectrometer_stop', 'mission_injection_stop'):
             issued = payload.get('_issued_monotonic', time.monotonic())
             if (not isinstance(issued, (int, float)) or not math.isfinite(issued)
                     or issued <= self._stop_cutoff or issued > time.monotonic()):
                 return False, 'Request predates stop/session or has invalid admission time', rejected
+        if action == 'automation_drain':
+            attempt = payload.get('attempt_id')
+            if not isinstance(attempt, str) or not attempt:
+                return False, 'Drain requires attempt_id', {'drain': 'failed'}
+            with self._control_lock:
+                return self._execute_control_action_locked(action, payload)
         if action == 'automation_cleanup':
             attempt = payload.get('attempt_id')
             with self.serial_lock:
@@ -3562,6 +3616,82 @@ class PumpControlNode(object):
             message = response.message if cleaned else 'Cleanup failed or controller session fault is latched'
             return cleaned, message, {
                 'cleanup': 'stopped' if cleaned else 'failed', 'attempt_id': attempt,
+            }
+        if action == 'automation_drain':
+            attempt = payload.get('attempt_id')
+            if not isinstance(attempt, str) or not attempt:
+                return False, 'Drain requires attempt_id', {'drain': 'failed'}
+            owner = self.sampling_context.get('attempt_id')
+            if attempt != owner:
+                return True, 'Drain owner superseded or not owned', {
+                    'drain': 'superseded' if owner else 'not_owned',
+                    'attempt_id': attempt,
+                    'owner_attempt_id': owner,
+                }
+            if self._preflight and self._preflight.snapshot().get('active'):
+                preserve_injection = self._can_preserve_injection(payload)
+                response = self._auto_stop_locked(
+                    None,
+                    confirm_stop=True,
+                    preserve_injection=preserve_injection,
+                )
+                return bool(response.success), response.message, {
+                    'drain': 'stopped_in_preflight',
+                    'attempt_id': attempt,
+                    'cleanup': 'stopped' if response.success else 'failed',
+                }
+            if not self.automation_engine.is_running():
+                return True, 'Automation already stopped', {
+                    'drain': 'already_stopped',
+                    'attempt_id': attempt,
+                }
+            try:
+                reaction_lag_s = max(0.0, float(payload.get('reaction_lag_s', 0.0) or 0.0))
+            except (TypeError, ValueError):
+                reaction_lag_s = 0.0
+            try:
+                margin_s = max(0.0, float(payload.get('tail_flush_margin_s', 0.0) or 0.0))
+            except (TypeError, ValueError):
+                margin_s = 0.0
+            oil_axis = payload.get('oil_axis') or self.preflight_config.get('oil_axis')
+            if isinstance(oil_axis, str):
+                oil_axis = oil_axis.strip().upper()
+            try:
+                rpm_raw = float(payload.get('tail_flush_rpm', 0.0) or 0.0)
+            except (TypeError, ValueError):
+                rpm_raw = 0.0
+            try:
+                sep_rpm = float(self.preflight_config.get('separation_rpm', 5.0) or 5.0)
+            except (TypeError, ValueError):
+                sep_rpm = 5.0
+            rpm = rpm_raw if rpm_raw > 0.0 else sep_rpm
+            oil_flush_spec = None
+            if reaction_lag_s > 0.0:
+                if oil_axis in ('X', 'Y', 'Z', 'A'):
+                    duration_s = reaction_lag_s + margin_s
+                    if duration_s > 0.0:
+                        oil_flush_spec = {
+                            'axis': oil_axis,
+                            'rpm': max(0.1, min(20.0, rpm)),
+                            'duration_s': duration_s,
+                        }
+                else:
+                    rospy.logwarn('Survey reaction_lag_s=%.2fs configured without oil_axis; skipping oil flush',
+                                  reaction_lag_s)
+            self._drain_stop_injection_on_flush = bool(payload.get('stop_injection_on_flush', True))
+            self._drain_requested_for_attempt = True
+            started_drain = self.automation_engine.request_drain_stop(oil_flush_spec)
+            if not started_drain:
+                return True, 'Automation already stopped', {
+                    'drain': 'already_stopped',
+                    'attempt_id': attempt,
+                }
+            self._publish_automation_status('draining_loop')
+            return True, 'Automation draining', {
+                'drain': 'draining',
+                'attempt_id': attempt,
+                'flush_duration_s': oil_flush_spec['duration_s'] if oil_flush_spec else 0.0,
+                'oil_axis': oil_flush_spec['axis'] if oil_flush_spec else None,
             }
         if self._automation_is_active() and action in ('injection_on', 'injection_set_speed',
                                                      'spectrometer_configure', 'spectrometer_i2c_map', 'spectrometer_start'):
@@ -4065,6 +4195,8 @@ class PumpControlNode(object):
             self.preflight_config = preflight_config
             self._preflight = None
             self._automation_injection_prepared = False
+            self._drain_stop_injection_on_flush = True
+            self._drain_requested_for_attempt = False
             self.automation_engine._last_error = None
             self.automation_engine._failed = False
             self.automation_engine._cleanup_failed = False
@@ -4635,7 +4767,16 @@ class PumpControlNode(object):
                     return
             with self.serial_lock:
                 pending_inj_stop = bool(getattr(self, '_pending_injection_stop', False))
-                preserve = (status_lower == 'finished' and self._should_preserve_mission_injection() and not pending_inj_stop)
+                drain_stopped_inj = bool(
+                    self._drain_requested_for_attempt
+                    and self._drain_stop_injection_on_flush
+                )
+                preserve = (
+                    status_lower == 'finished'
+                    and self._should_preserve_mission_injection()
+                    and not pending_inj_stop
+                    and not drain_stopped_inj
+                )
                 if not preserve:
                     self._pending_injection_stop = False
                 self._attempt_lease_active = False
@@ -4810,6 +4951,9 @@ class PumpControlNode(object):
             "serial_recovery_error": self._serial_recovery_error,
             "running": running,
             "paused": paused,
+            "draining": bool(engine_status.get("draining", False)),
+            "drain_phase": engine_status.get("phase", "idle"),
+            "flush_remaining_s": float(engine_status.get("flush_remaining_s", 0.0) or 0.0),
             "automation_step": automation_step,
             "automation_total": total_steps,
             "current_loop": reported_loop,

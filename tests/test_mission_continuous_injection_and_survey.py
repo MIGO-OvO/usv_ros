@@ -1274,6 +1274,329 @@ class UnderwayPrerollTrackAndArchiveTests(unittest.TestCase):
 
         settings_tsx = (Path(__file__).resolve().parents[1] / 'frontend' / 'src' / 'pages' / 'Settings.tsx').read_text(encoding='utf-8')
         self.assertIn('survey_continuous_mode', settings_tsx)
+        self.assertIn('survey_reaction_lag_s', settings_tsx)
+
+
+class SurveyGracefulDrainTests(unittest.TestCase):
+    def _build_real_engine_pair(self):
+        pump_mod, pump, trig_mod, trig, sent, fake_serial = MissionContinuousInjectionTests._build_pump_and_trigger(self)
+        # Restore real AutomationEngine step hooks (wait quickly in test)
+        step_events = []
+        pump.automation_engine.on_step_command = pump._send_automation_step
+
+        def fast_step_wait(step):
+            step_events.append(step.get('name'))
+            time.sleep(0.06)
+            return pump.automation_engine.is_running()
+
+        pump.automation_engine.on_step_wait = fast_step_wait
+        pump._real_measurement_ready = lambda allow_recovery=False: True
+        pump._latest_spectro_received_at = time.monotonic()
+
+        # Wire pump automation_status_pub -> trig._automation_status_cb
+        pump.automation_status_pub = SimpleNamespace(
+            publish=lambda msg: trig._automation_status_cb(msg)
+        )
+        # Keep owner heartbeat alive automatically when engine checks it
+        orig_owner_pub = trig.owner_pub
+        trig.owner_pub = SimpleNamespace(
+            publish=lambda msg: (
+                pump._owner_heartbeat_cb(msg),
+                orig_owner_pub.publish(msg),
+            )
+        )
+
+        # Configure real steps + oil_axis + reaction lag
+        config = trig._get_default_config()
+        config['pump_settings'] = {
+            'pid_mode': False,
+            'pid_precision': 0.1,
+            'default_speed': 60,
+            'preflight': {'oil_axis': 'A', 'separation_turns': 0.0, 'separation_rpm': 5.0},
+            'injection_pump_policy': {'mode': 'manual', 'lead_time_s': 0.0, 'stop_on_finish': True},
+        }
+        config['sampling_sequence'] = {
+            'loop_count': 0,
+            'steps': [
+                {'name': 'step1', 'X': {'enable': 'E', 'direction': 'F', 'speed': '60', 'angle': '10'}, 'interval': 30},
+                {'name': 'step2', 'Y': {'enable': 'E', 'direction': 'F', 'speed': '60', 'angle': '10'}, 'interval': 30},
+            ],
+        }
+        config['mapping_profile'] = {
+            'survey_continuous_mode': True,
+            'survey_reaction_lag_s': 0.15,
+            'survey_tail_flush_margin_s': 0.10,
+            'survey_tail_flush_rpm': 8.0,
+        }
+        trig._load_config = lambda: config
+        return pump_mod, pump, trig_mod, trig, sent, fake_serial, step_events, config
+
+    def _start_real_survey(self, pump_mod, pump, trig, config):
+        # Start in AUTO + armed with mission injection active
+        trig._state_cb(SimpleNamespace(connected=True, armed=True, mode='AUTO'))
+        MissionContinuousInjectionTests._wait_injection_started(self, trig, pump)
+
+        pump.automation_engine.is_running()
+        trig._survey_active = True
+        trig._survey_sample_active = True
+        trig._survey_generation = 'gen-real'
+        trig._survey_started_in_auto = True
+        trig._survey_entered_auto = True
+        trig._survey_draining = False
+        trig._survey_drain_reason = None
+        ctx = {
+            'source': 'survey',
+            'attempt_id': 'survey-drain-1',
+            'record_id': 'rec-drain-1',
+            'timestamp_start': time.time(),
+            'injection_session_id': trig._mission_injection_session_id,
+            'continuous_survey': True,
+            'started': True,
+            'measurement_started': True,
+        }
+        trig.is_sampling = True
+        trig.current_sampling_context = ctx
+        trig._survey_owner_attempt_id = ctx['attempt_id']
+
+        with patch.object(pump_mod, 'load_zero_offsets', return_value={'X': 0.0, 'Y': 0.0}), \
+                patch.object(pump_mod.AutomationPreflight, 'run', return_value=None):
+            ok, msg, _ = pump._execute_control_action('automation_start', {
+                'attempt_id': ctx['attempt_id'],
+                'injection_session_id': trig._mission_injection_session_id,
+                'source': 'survey',
+                'steps': config['sampling_sequence']['steps'],
+                'loop_count': 0,
+                'pid_mode': False,
+                'preflight': config['pump_settings']['preflight'],
+                'injection_pump_policy': {'mode': 'manual', 'speed': 60, 'stop_on_finish': False},
+            })
+            self.assertTrue(ok, msg)
+            if pump._preflight_thread and pump._preflight_thread.is_alive():
+                pump._preflight_thread.join(1.0)
+        return ctx
+
+    def test_survey_stop_31016_drains_current_loop_switches_loiter_and_flushes_oil(self):
+        pump_mod, pump, trig_mod, trig, sent, fake_serial, step_events, config = self._build_real_engine_pair()
+        mode_requests = []
+        trig.set_mode_client = object()
+        trig.set_mode = lambda m: (mode_requests.append(m), trig._state_cb(SimpleNamespace(connected=True, armed=True, mode=m)), True)[-1]
+
+        self._start_real_survey(pump_mod, pump, trig, config)
+        # Wait until step1 is running in loop 1
+        deadline = time.monotonic() + 1.0
+        while not step_events and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(step_events)
+
+        # 31016 returns immediately without blocking on loop or oil flush
+        t0 = time.monotonic()
+        self.assertTrue(trig._stop_survey(reason='survey_stop'))
+        self.assertLess(time.monotonic() - t0, 0.25)
+        self.assertTrue(trig._survey_draining)
+        self.assertTrue(trig._survey_active)
+        self.assertTrue(trig.is_sampling)
+        self.assertEqual(trig._sampling_results, [])
+
+        # LOITER was requested asynchronously, and switching to LOITER did NOT kill the drain
+        deadline = time.monotonic() + 1.0
+        while not mode_requests and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(mode_requests, ['LOITER'])
+        self.assertTrue(trig._survey_draining)
+        self.assertTrue(pump.inject_pump_enabled)
+
+        # Wait for full graceful drain completion (step2 finishes + oil flush 0.25s + cleanup)
+        deadline = time.monotonic() + 3.0
+        while (trig._survey_active or not trig._sampling_results) and time.monotonic() < deadline:
+            pump._owner_last_seen = time.monotonic()
+            time.sleep(0.02)
+
+        self.assertFalse(trig._survey_active)
+        self.assertFalse(trig._survey_draining)
+        self.assertFalse(trig.is_sampling)
+        self.assertIn('step2', step_events)
+        self.assertIn('AEFV8JG', sent)
+        self.assertIn('PUMP:OFF', sent)
+        self.assertFalse(fake_serial.pump_enabled)
+        self.assertFalse(pump.inject_pump_enabled)
+        self.assertEqual(trig._sampling_results[-1]['outcome'], 'succeeded')
+        self.assertEqual(trig._sampling_results[-1]['reason'], 'survey_completed')
+        self.assertEqual(trig._sample_records[-1]['outcome'], 'succeeded')
+        # Ensure PUMP:OFF was sent before AEFV8JG and STOPALL after AEFV8JG
+        idx_pump_off = sent.index('PUMP:OFF')
+        idx_flush = sent.index('AEFV8JG')
+        self.assertLess(idx_pump_off, idx_flush)
+        self.assertIn('STOPALL', sent[idx_flush + 1:])
+
+    def test_mission_complete_from_hold_then_auto_drains_and_reuses_separation_rpm(self):
+        pump_mod, pump, trig_mod, trig, sent, fake_serial, step_events, config = self._build_real_engine_pair()
+        config['mapping_profile']['survey_tail_flush_rpm'] = 0.0  # fallback to separation_rpm=5.0
+
+        # Start survey in HOLD first (pre-AUTO preflight workflow), then enter AUTO
+        trig._state_cb(SimpleNamespace(connected=True, armed=False, mode='HOLD'))
+        trig._survey_active = True
+        trig._survey_sample_active = True
+        trig._survey_generation = 'gen-hold-first'
+        trig._survey_started_in_auto = False
+        trig._survey_entered_auto = False
+
+        # Transition to AUTO + armed -> _survey_entered_auto must flip True and start auto_mission injection
+        trig._state_cb(SimpleNamespace(connected=True, armed=True, mode='AUTO'))
+        MissionContinuousInjectionTests._wait_injection_started(self, trig, pump)
+        self.assertTrue(trig._survey_entered_auto)
+
+        ctx = {
+            'source': 'survey',
+            'attempt_id': 'survey-hold-auto',
+            'record_id': 'rec-hold-auto',
+            'timestamp_start': time.time(),
+            'injection_session_id': trig._mission_injection_session_id,
+            'continuous_survey': True,
+            'started': True,
+            'measurement_started': True,
+        }
+        trig.is_sampling = True
+        trig.current_sampling_context = ctx
+        trig._survey_owner_attempt_id = ctx['attempt_id']
+
+        with patch.object(pump_mod, 'load_zero_offsets', return_value={'X': 0.0, 'Y': 0.0}), \
+                patch.object(pump_mod.AutomationPreflight, 'run', return_value=None):
+            ok, msg, _ = pump._execute_control_action('automation_start', {
+                'attempt_id': ctx['attempt_id'],
+                'injection_session_id': trig._mission_injection_session_id,
+                'source': 'survey',
+                'steps': config['sampling_sequence']['steps'],
+                'loop_count': 0,
+                'pid_mode': False,
+                'preflight': config['pump_settings']['preflight'],
+                'injection_pump_policy': {'mode': 'manual', 'speed': 60, 'stop_on_finish': False},
+            })
+            self.assertTrue(ok, msg)
+            if pump._preflight_thread and pump._preflight_thread.is_alive():
+                pump._preflight_thread.join(1.0)
+
+        deadline = time.monotonic() + 1.0
+        while not step_events and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        trig._handle_auto_mission_complete()
+        deadline = time.monotonic() + 1.0
+        while not trig._survey_draining and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(trig._survey_draining)
+        # During stage 1 (draining_loop), injection pump stays running
+        self.assertTrue(pump.inject_pump_enabled)
+
+        deadline = time.monotonic() + 3.0
+        while (trig._survey_active or not trig._sampling_results) and time.monotonic() < deadline:
+            pump._owner_last_seen = time.monotonic()
+            time.sleep(0.02)
+
+        self.assertFalse(trig._survey_active)
+        self.assertFalse(pump.inject_pump_enabled)
+        self.assertIn('AEFV5JG', sent)
+        self.assertEqual(trig._sampling_results[-1]['outcome'], 'succeeded')
+        self.assertEqual(trig._sampling_results[-1]['reason'], 'mission_complete')
+
+    def test_survey_stop_in_preflight_stops_immediately_without_flush(self):
+        pump_mod, pump, _, trig, sent, _, _, config = self._build_real_engine_pair()
+        trig._state_cb(SimpleNamespace(connected=True, armed=True, mode='AUTO'))
+        MissionContinuousInjectionTests._wait_injection_started(self, trig, pump)
+
+        preflight_started = threading.Event()
+        preflight_release = threading.Event()
+
+        def blocking_preflight(self_pf, *args, **kwargs):
+            preflight_started.set()
+            while not self_pf.cancelled.is_set() and not preflight_release.is_set():
+                time.sleep(0.01)
+            if self_pf.cancelled.is_set():
+                raise pump_mod.PreflightCancelled()
+
+        trig._survey_active = True
+        trig._survey_sample_active = True
+        trig._survey_generation = 'gen-pf'
+        ctx = {
+            'source': 'survey',
+            'attempt_id': 'survey-pf-stop',
+            'record_id': 'rec-pf-stop',
+            'timestamp_start': time.time(),
+            'injection_session_id': trig._mission_injection_session_id,
+            'continuous_survey': True,
+            'started': True,
+            'measurement_started': False,
+        }
+        trig.is_sampling = True
+        trig.current_sampling_context = ctx
+
+        with patch.object(pump_mod, 'load_zero_offsets', return_value={'X': 0.0, 'Y': 0.0}), \
+                patch.object(pump_mod.AutomationPreflight, 'run', blocking_preflight):
+            ok, _, _ = pump._execute_control_action('automation_start', {
+                'attempt_id': ctx['attempt_id'],
+                'injection_session_id': trig._mission_injection_session_id,
+                'source': 'survey',
+                'steps': config['sampling_sequence']['steps'],
+                'loop_count': 0,
+                'pid_mode': False,
+                'preflight': config['pump_settings']['preflight'],
+                'injection_pump_policy': {'mode': 'manual', 'speed': 60, 'stop_on_finish': False},
+            })
+            self.assertTrue(ok)
+            self.assertTrue(preflight_started.wait(1.0))
+            try:
+                self.assertTrue(trig._stop_survey(reason='survey_stop'))
+                self.assertFalse(trig._survey_active)
+                self.assertFalse(trig._survey_draining)
+                self.assertNotIn('AEFV8JG', sent)
+                self.assertEqual(trig._sampling_results[-1]['outcome'], 'cancelled')
+            finally:
+                preflight_release.set()
+
+    def test_duplicate_31016_idempotent_and_31011_interrupts_oil_flush(self):
+        pump_mod, pump, _, trig, sent, fake_serial, step_events, config = self._build_real_engine_pair()
+        config['mapping_profile']['survey_reaction_lag_s'] = 2.0  # long flush so we can interrupt it
+        self._start_real_survey(pump_mod, pump, trig, config)
+
+        deadline = time.monotonic() + 1.0
+        while not step_events and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        self.assertTrue(trig._stop_survey(reason='survey_stop'))
+        # Duplicate 31016 during drain is idempotent and does not abort drain
+        self.assertTrue(trig._stop_survey(reason='survey_stop'))
+        self.assertTrue(trig._survey_draining)
+
+        # Wait until oil flush actually starts
+        deadline = time.monotonic() + 2.0
+        while 'AEFV8JG' not in sent and time.monotonic() < deadline:
+            pump._owner_last_seen = time.monotonic()
+            time.sleep(0.01)
+        self.assertIn('AEFV8JG', sent)
+
+        # 31011 emergency stop immediately interrupts oil flush and sends STOPALL
+        sent.clear()
+        self.assertTrue(trig._stop_sampling_sequence())
+        self.assertFalse(trig._survey_active)
+        self.assertFalse(trig._survey_draining)
+        self.assertFalse(trig.is_sampling)
+        self.assertIn('STOPALL', sent)
+        self.assertFalse(fake_serial.pump_enabled)
+        self.assertEqual(trig._sampling_results[-1]['outcome'], 'cancelled')
+
+    def test_mapping_profile_reaction_lag_normalization(self):
+        profile = normalize_mapping_profile_config({
+            'survey_reaction_lag_s': 999.0,
+            'survey_tail_flush_margin_s': -3.0,
+            'survey_tail_flush_rpm': 0.02,
+        })
+        self.assertEqual(profile['survey_reaction_lag_s'], 600.0)
+        self.assertEqual(profile['survey_tail_flush_margin_s'], 0.0)
+        self.assertEqual(profile['survey_tail_flush_rpm'], 0.1)
+
+        default_profile = normalize_mapping_profile_config({})
+        self.assertEqual(default_profile['survey_reaction_lag_s'], 0.0)
+        self.assertEqual(default_profile['survey_tail_flush_margin_s'], 5.0)
+        self.assertEqual(default_profile['survey_tail_flush_rpm'], 0.0)
 
 
 if __name__ == '__main__':
