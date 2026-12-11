@@ -4272,10 +4272,13 @@ class PumpControlNode(object):
         # Web UI never shows a stale cause.
         self._reset_terminal()
         self.last_automation_failure = {}
-        if not self._real_measurement_ready():
-            self._set_terminal_reason('spectrometer_not_ready')
-            self._publish_automation_status('rejected')
-            return TriggerResponse(success=False, message='spectrometer_not_ready: prepare real acquisition and baseline before sampling')
+        # Admission deliberately does not require a fresh measurement or a
+        # baseline. Homing, the 360 deg compensation, the oil separation and
+        # the injection pre-start consume no samples, so an underway survey
+        # started by the flight controller must still prepare mechanically
+        # while the detector is cold. Measurement is required only at the
+        # hand-off to formal acquisition (_run_preflight -> verifying), which
+        # terminates the attempt with spectrometer_not_ready when unmet.
 
         if self.manual_mode_enabled:
             # The same control lock excludes manual moves throughout hand-off.
@@ -4409,6 +4412,11 @@ class PumpControlNode(object):
                 injection_arg, keep_running_check=keep_running_check,
             )
             with self._control_lock:
+                # Formal acquisition hand-off. This is the first and only point
+                # where a fresh real frame plus a live baseline is mandatory:
+                # everything above is mechanical preparation and must survive a
+                # cold detector. A failure here is reported as
+                # spectrometer_not_ready through _fail_preflight.
                 self._check_preflight_active()
                 self._automation_injection_prepared = bool(injection_arg)
                 if injection_arg and expected_sid:

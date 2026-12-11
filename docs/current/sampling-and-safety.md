@@ -114,7 +114,7 @@ ROS 侧在正式步骤、独立回零和 Preflight 共用 `/automation/pid_wait_
 
 ## 无 GPS 采样策略
 
-所有真实采样入口（QGC 手动点采样 `31010`、Web 自动化、FCU 航点采样、走航和 `lab_real`）均允许无 GPS 启动；历史配置里的 `require_gps`、`survey_require_gps` 和 `allow_no_gps` 参数均不生效。真实设备启动的必要条件是当前串口会话的真实有效测量、合法基线与有效配置。
+所有真实采样入口（QGC 手动点采样 `31010`、Web 自动化、FCU 航点采样、走航和 `lab_real`）均允许无 GPS 启动；历史配置里的 `require_gps`、`survey_require_gps` 和 `allow_no_gps` 参数均不生效。接单本身只要求串口会话、有效配置与 owner 心跳；正式进入采集前（preflight `verifying` 交接）必须满足当前串口会话的真实有效测量、合法基线与有效配置，否则以 `spectrometer_not_ready` 终止本次 attempt。归零、360° 补偿、油相分隔与进样预启动属于机械准备，不因检测器尚未出帧或基线未设而拒绝。
 
 硬件定位有效时，系统冻结采样开始位置；无定位、失锁或定位过期时，依然创建真实采样记录（坐标为 `null`、`position_source=<source>_no_gps`、`simulated=false`），不伪造坐标也不回填结束位置，无定位记录不进入污染物地图。走航在无可用定位时按时间间隔采样，仅定位有效时检查最小距离；飞控导航自身的定位要求独立于载荷采样。跨端坐标绑定细则见工作空间 `docs/current/80_sample_gps_binding.md`。
 
