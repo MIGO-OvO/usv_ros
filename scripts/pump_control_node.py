@@ -32,6 +32,7 @@ Services:
 
 from __future__ import print_function
 
+import collections
 import copy
 import json
 import math
@@ -698,6 +699,18 @@ class PumpControlNode(object):
         if (not math.isfinite(self.spectro_stale_stop_timeout)
                 or not self.measurement_timeout <= self.spectro_stale_stop_timeout <= 60.0):
             raise ValueError('spectro_stale_stop_timeout must be in [measurement_timeout, 60] seconds')
+        self.survey_spectro_attempts = max(1, int(rospy.get_param('~survey_spectro_attempts', 3)))
+        self.survey_spectro_attempt_timeout_s = max(
+            5.0, float(rospy.get_param('~survey_spectro_attempt_timeout_s', 25.0)))
+        self.survey_spectro_fresh_window_s = max(
+            self.measurement_timeout,
+            float(rospy.get_param('~survey_spectro_fresh_window_s', 5.0)))
+        self.survey_auto_baseline_window_s = max(
+            2.0, float(rospy.get_param('~survey_auto_baseline_window_s', 10.0)))
+        self.survey_auto_baseline_max_rsd = max(
+            0.0, float(rospy.get_param('~survey_auto_baseline_max_rsd', 0.02)))
+        self._spectro_recent = collections.deque(maxlen=3000)
+        self._spectro_autostart = False
         self.spectro_reference_voltage = float(self.spectro_config.get('reference_voltage', 0.0))
         self.spectro_baseline_voltage = float(self.spectro_config.get('baseline_voltage', 0.0))
         self._spectro_reference_context = None
@@ -1790,6 +1803,7 @@ class PumpControlNode(object):
         with self.serial_lock:
             self._ads_state = 2
             self._clear_spectro_reference()
+            self._spectro_recent.clear()
             self._spectro_start_ack_at = None
             self._last_valid_spectro_at = None
             self._spectro_first_frame_deadline = None
@@ -2881,6 +2895,7 @@ class PumpControlNode(object):
     def _invalidate_spectro(self, reason):
         self._spectro_agg_frames = []
         self._spectro_agg_started = None
+        self._spectro_recent.clear()
         self.latest_spectro = dict(self.latest_spectro or {})
         self.latest_spectro.update(valid=False, stale=True, status=reason)
         if self._spectro_invalid_published:
@@ -3136,6 +3151,11 @@ class PumpControlNode(object):
             'baseline_set': self._spectro_reference_ready(),
         })
         self.spectro_absorbance_pub.publish(absorbance_msg)
+        self._spectro_recent.append((
+            time.monotonic(),
+            avg_voltage,
+            any(bool(f.get('saturated')) for f in frames),
+        ))
 
     def _on_health_received(self, data):
         """检测装置健康数据回调。"""
@@ -3199,7 +3219,7 @@ class PumpControlNode(object):
                 'reference_ready': self._spectro_reference_ready(),
             }
 
-    def _real_measurement_ready(self, require_reference=True, allow_recovery=False):
+    def _real_measurement_ready(self, require_reference=True, allow_recovery=False, fresh_window=None):
         snapshot = self._measurement_snapshot()
         # Clock is read after the snapshot, so the age of the snapshotted frame
         # is never negative and a frame accepted mid-check cannot invalidate it.
@@ -3209,8 +3229,13 @@ class PumpControlNode(object):
             return False
         sample = snapshot['sample']
         age = now - last_valid_at
-        fresh = (snapshot['state'] == 'acquiring' and age <= self.measurement_timeout
-                 and sample.get('valid') and not sample.get('stale'))
+        if fresh_window is not None:
+            timeout = max(self.measurement_timeout, float(fresh_window))
+            fresh = (snapshot['state'] in ('acquiring', 'stale') and age <= timeout
+                     and (sample.get('valid') or sample.get('status') == 'stale'))
+        else:
+            fresh = (snapshot['state'] == 'acquiring' and age <= self.measurement_timeout
+                     and sample.get('valid') and not sample.get('stale'))
         # Recovery permits waiting only, never initial admission, a new motion,
         # baseline capture or sample completion. Explicit device errors fail.
         recovering = (allow_recovery and snapshot['state'] in ('acquiring', 'stale')
@@ -3229,8 +3254,8 @@ class PumpControlNode(object):
         self.spectro_reference_voltage = 0.0
         self.spectro_config['reference_voltage'] = 0.0
 
-    def _set_spectro_reference_voltage(self, voltage):
-        if not self._real_measurement_ready(require_reference=False):
+    def _set_spectro_reference_voltage(self, voltage, fresh_window=None):
+        if not self._real_measurement_ready(require_reference=False, fresh_window=fresh_window):
             return False, 'spectrometer_not_ready: fresh real measurement required for baseline'
         try:
             reference_voltage = float(voltage)
@@ -3278,7 +3303,9 @@ class PumpControlNode(object):
 
     # Preparation phases that only move mechanics. None of them reads the
     # detector, so a silent spectrometer must not cancel them.
-    MECHANICAL_PREFLIGHT_PHASES = ('checking', 'homing', 'compensating', 'separating', 'injection')
+    MECHANICAL_PREFLIGHT_PHASES = (
+        'spectro_start', 'checking', 'homing', 'compensating', 'separating', 'injection', 'spectro_wait'
+    )
 
     def _measurement_required_now(self):
         """Whether the phase that owns the task actually needs real samples.
@@ -4194,6 +4221,7 @@ class PumpControlNode(object):
             )
             self.preflight_config = preflight_config
             self._preflight = None
+            self._spectro_autostart = bool(data.get('spectrometer_autostart', False))
             self._automation_injection_prepared = False
             self._drain_stop_injection_on_flush = True
             self._drain_requested_for_attempt = False
@@ -4326,11 +4354,16 @@ class PumpControlNode(object):
         if self._controller_fault:
             raise PreflightError(self._terminal_reason or 'controller_fault',
                                  'Preflight controller fault: ' + self._controller_fault)
-        if require_measurement and not self._real_measurement_ready():
-            # Hand-off to formal acquisition needs a fresh sample and a baseline
-            # for this session. A stale-but-recoverable sample is not enough to
-            # start consuming samples the operator expects to be recorded.
-            raise PreflightError('spectrometer_not_ready', 'Preflight requires fresh real acquisition and baseline')
+        if require_measurement:
+            if getattr(self, '_spectro_autostart', False):
+                ready = self._real_measurement_ready(fresh_window=self.survey_spectro_fresh_window_s)
+            else:
+                ready = self._real_measurement_ready()
+            if not ready:
+                # Hand-off to formal acquisition needs a fresh sample and a baseline
+                # for this session. A stale-but-recoverable sample is not enough to
+                # start consuming samples the operator expects to be recorded.
+                raise PreflightError('spectrometer_not_ready', 'Preflight requires fresh real acquisition and baseline')
         if (self.serial_conn is not self._preflight_connection or
                 not self.serial_conn or not self.serial_conn.is_open):
             raise PreflightError('serial_disconnected', 'Preflight serial session changed or disconnected')
@@ -4374,6 +4407,130 @@ class PumpControlNode(object):
                 raise PreflightError('controller_fault', 'Preflight invalid/stale angle for ' + axis)
         return angles
 
+    def _describe_measurement_gap(self):
+        snapshot = self._measurement_snapshot()
+        now = time.monotonic()
+        last_valid_at = snapshot['last_valid_at']
+        age_str = ('%.2fs' % max(0.0, now - last_valid_at)) if last_valid_at is not None else 'none'
+        return 'state=%s config=%s ack=%s age=%s' % (
+            snapshot['state'],
+            snapshot['config_state'],
+            'yes' if snapshot['start_ack_at'] is not None else 'no',
+            age_str,
+        )
+
+    def _restart_spectrometer_for_survey(self, reason='autostart'):
+        previous_cancel = getattr(self._action_local, 'cancel', None)
+        self._action_local.cancel = previous_cancel or self._automation_cancel
+        try:
+            with self._control_lock:
+                self._spectro_cleanup_error = None
+                self._refresh_runtime_settings()
+                ok, msg = self._initialize_spectrometer(start=True)
+        except Exception as exc:
+            ok, msg = False, str(exc)
+        finally:
+            self._action_local.cancel = previous_cancel
+        if not ok:
+            rospy.logwarn('Survey spectrometer %s failed: %s', reason, msg)
+        return ok, msg
+
+    def _survey_spectro_prepare(self):
+        self._check_preflight_active(require_measurement=False)
+        fresh_window = max(self.measurement_timeout, float(getattr(self, 'survey_spectro_fresh_window_s', 5.0)))
+        if self._real_measurement_ready(require_reference=False, fresh_window=fresh_window):
+            return
+        snapshot = self._measurement_snapshot()
+        now = time.monotonic()
+        if (snapshot['connection_open'] and not snapshot['fault']
+                and snapshot['state'] == 'starting'
+                and snapshot['first_frame_deadline'] is not None
+                and now <= snapshot['first_frame_deadline']):
+            return
+        self._restart_spectrometer_for_survey('autostart')
+
+    def _try_auto_baseline(self):
+        window_s = max(2.0, float(getattr(self, 'survey_auto_baseline_window_s', 10.0)))
+        max_rsd = max(0.0, float(getattr(self, 'survey_auto_baseline_max_rsd', 0.02)))
+        output_hz = max(1, int((self.spectro_config or {}).get('spectro_output_hz', 10) or 10))
+        min_frames = max(3, int(0.6 * window_s * output_hz))
+        with self.serial_lock:
+            ack_at = self._spectro_start_ack_at
+            recent = list(getattr(self, '_spectro_recent', ()))
+        now = time.monotonic()
+        if ack_at is None:
+            return False, 'awaiting_start_ack'
+        frames = [
+            item for item in recent
+            if now - item[0] <= window_s and item[0] >= ack_at
+        ]
+        if not frames:
+            return False, 'baseline_window_empty'
+        earliest_t = min(item[0] for item in frames)
+        if now - earliest_t < 0.9 * window_s:
+            return False, 'baseline_window_warming:%.1f/%.1fs' % (now - earliest_t, window_s)
+        if len(frames) < min_frames:
+            return False, 'baseline_insufficient_frames:%d/%d' % (len(frames), min_frames)
+        if any(item[2] for item in frames):
+            return False, 'baseline_saturated'
+        voltages = [float(item[1]) for item in frames]
+        mean = sum(voltages) / len(voltages)
+        if not math.isfinite(mean) or mean <= 0.0:
+            return False, 'baseline_nonpositive_mean'
+        variance = sum((v - mean) ** 2 for v in voltages) / len(voltages)
+        std = variance ** 0.5
+        rsd = std / mean
+        if rsd > max_rsd:
+            return False, 'baseline_unstable_rsd:%.4f>%.4f' % (rsd, max_rsd)
+        ok, msg = self._set_spectro_reference_voltage(
+            mean, fresh_window=getattr(self, 'survey_spectro_fresh_window_s', 5.0))
+        if not ok:
+            return False, msg
+        rospy.loginfo(
+            'Survey auto baseline set: mean=%.6f V frames=%d rsd=%.5f',
+            mean, len(frames), rsd,
+        )
+        return True, 'baseline_set'
+
+    def _survey_measurement_wait(self, preparation):
+        attempts = max(1, int(getattr(self, 'survey_spectro_attempts', 3)))
+        attempt_timeout_s = max(5.0, float(getattr(self, 'survey_spectro_attempt_timeout_s', 25.0)))
+        fresh_window = max(self.measurement_timeout, float(getattr(self, 'survey_spectro_fresh_window_s', 5.0)))
+        last_reason = 'spectrometer_not_ready'
+        for attempt in range(1, attempts + 1):
+            preparation.stage('spectro_wait', spectro_attempt=attempt, spectro_attempts=attempts)
+            deadline = time.monotonic() + attempt_timeout_s
+            last_data_ok = False
+            while True:
+                preparation._check()
+                with self._control_lock:
+                    data_ok = self._real_measurement_ready(require_reference=False, fresh_window=fresh_window)
+                    last_data_ok = data_ok
+                    if data_ok:
+                        if self._spectro_reference_ready():
+                            return
+                        baseline_ok, baseline_reason = self._try_auto_baseline()
+                        if baseline_ok:
+                            return
+                        last_reason = baseline_reason
+                    else:
+                        last_reason = self._describe_measurement_gap()
+                if time.monotonic() >= deadline:
+                    break
+                preparation.changed.wait(min(0.1, max(0.0, deadline - time.monotonic())))
+                preparation.changed.clear()
+            rospy.logwarn(
+                'Survey spectrometer wait attempt %d/%d timed out: %s',
+                attempt, attempts, last_reason,
+            )
+            if attempt < attempts and not last_data_ok:
+                self._check_preflight_active(require_measurement=False)
+                self._restart_spectrometer_for_survey('retry')
+        raise PreflightError(
+            'spectrometer_not_ready',
+            'Spectrometer not ready after %d attempts: %s' % (attempts, last_reason),
+        )
+
     def _run_preflight(self):
         preparation = self._preflight
         try:
@@ -4407,9 +4564,12 @@ class PumpControlNode(object):
                 (lambda sid=expected_sid, gen=expected_gen: self._is_mission_injection_keep_running_valid(sid, gen))
                 if expected_sid else None
             )
+            autostart = bool(getattr(self, '_spectro_autostart', False))
             preparation.run(
                 motors, zeros, self.preflight_config, preparation.PID_PRECISION_DEG,
                 injection_arg, keep_running_check=keep_running_check,
+                spectro_prepare=self._survey_spectro_prepare if autostart else None,
+                measurement_wait=(lambda: self._survey_measurement_wait(preparation)) if autostart else None,
             )
             with self._control_lock:
                 # Formal acquisition hand-off. This is the first and only point

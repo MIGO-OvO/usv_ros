@@ -1260,13 +1260,22 @@ class MAVLinkTriggerNode(object):
         reported = data.get('sampling_context')
         if not isinstance(reported, dict):
             return
+        enter_surveying = False
         if (bool(data.get('running'))
                 and str(data.get('preflight_phase') or '').strip().lower() in ('', 'idle', 'complete')):
             with self.state_lock:
                 ctx = self.current_sampling_context
                 if (isinstance(ctx, dict) and reported.get('attempt_id')
                         and ctx.get('attempt_id') == reported.get('attempt_id')):
+                    was_started = bool(ctx.get('measurement_started'))
                     ctx['measurement_started'] = True
+                    if not was_started and ctx.get('source') == 'survey' and self._survey_active:
+                        enter_surveying = True
+        if enter_surveying:
+            self._set_mission_state(
+                MissionState.SURVEYING,
+                "{:.1f}".format(getattr(self, "_survey_interval", 5.0)),
+            )
         self._emit_request_event(reported.get('mavlink_request'), 'progress',
                                  reason=data.get('terminal_reason') or '',
                                  attempt_id=reported.get('attempt_id'),
@@ -2616,7 +2625,7 @@ class MAVLinkTriggerNode(object):
                 raw.get("survey_max_speed_mps", defaults["survey_max_speed_mps"]),
                 defaults["survey_max_speed_mps"],
             )),
-            "survey_require_valid_spectrometer": _bool_or_default(
+            "survey_require_valid_spectrometer": _bool_or_default(  # 已废弃，保留兼容解析但不再作为门禁使用
                 raw.get("survey_require_valid_spectrometer", defaults["survey_require_valid_spectrometer"]),
                 defaults["survey_require_valid_spectrometer"],
             ),
@@ -2681,9 +2690,7 @@ class MAVLinkTriggerNode(object):
         last_position = snapshot["last_position"]
         speed = snapshot["speed"]
 
-        if gate["survey_require_valid_spectrometer"] and not snapshot["spectrometer"].get("valid", False):
-            return False, "spectrometer_invalid"
-
+        # 已废弃的分光门禁已移除：走航改为预准备阶段自动启动分光并校验。
         if continuous:
             return True, ""
 
@@ -2791,6 +2798,7 @@ class MAVLinkTriggerNode(object):
 
         steps_data = self._build_steps_payload(config, self.current_waypoint)
         steps_data['loop_count'] = 0 if continuous else 1
+        steps_data['spectrometer_autostart'] = True
         policy = self._sampling_injection_policy(config, source='survey')
         if continuous:
             policy = dict(policy, stop_on_finish=False)
@@ -2857,7 +2865,7 @@ class MAVLinkTriggerNode(object):
             self._survey_active = True
             self._survey_thread = threading.Thread(target=self._survey_loop, args=(self._survey_generation,), daemon=True)
             rospy.loginfo("Survey started, interval=%.1fs", self._survey_interval)
-            self._set_mission_state(MissionState.SURVEYING, "{:.1f}".format(self._survey_interval))
+            self._set_mission_state(MissionState.WAITING_STABLE, "survey_preflight")
             self._publish_status("survey_started")
             self._survey_thread.start()
         return True

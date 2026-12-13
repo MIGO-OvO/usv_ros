@@ -127,6 +127,46 @@ class PayloadStatusArbitrationTests(unittest.TestCase):
                             observed.append(self.transmitted_status())
                     self.assertEqual(observed, [expected] * len(observed))
 
+    def test_mission_current_does_not_clobber_mission_state_and_preflight_overrides_surveying(self):
+        with patch.object(self.module.time, 'monotonic', return_value=100.0):
+            self.mission('SURVEYING:5.0')
+            self.assertEqual(self.bridge._last_mission_state, 'SURVEYING')
+
+            published = []
+            self.bridge._fcu_sampling_pub = SimpleNamespace(
+                publish=lambda m: published.append(json.loads(m.data)['action'])
+            )
+            mc_complete = SimpleNamespace(
+                get_type=lambda: 'MISSION_CURRENT',
+                get_srcSystem=lambda: self.bridge._sys_id,
+                get_srcComponent=lambda: 1,
+                mission_state=5,
+                seq=4,
+            )
+            mc_active = SimpleNamespace(
+                get_type=lambda: 'MISSION_CURRENT',
+                get_srcSystem=lambda: self.bridge._sys_id,
+                get_srcComponent=lambda: 1,
+                mission_state=3,
+                seq=1,
+            )
+            queue = [mc_complete, mc_active, None]
+            self.bridge._conn = SimpleNamespace(
+                mav=self.mav,
+                recv_match=lambda blocking=False: queue.pop(0) if queue else None,
+            )
+            self.bridge._receive_mavlink_messages()
+            self.assertEqual(published, ['mission_complete', 'mission_restarted'])
+            self.assertEqual(self.bridge._last_mission_state, 'SURVEYING')
+            self.assertEqual(self.bridge._last_fcu_mission_state, 3)
+
+            # Preflight active keeps USV_STAT=8 even when SURVEYING or WAITING_STABLE arrives
+            self.automation('preflight', running=True, preflight={'active': True})
+            self.assertEqual(self.transmitted_status(), 8)
+            for state in ('WAITING_STABLE:survey_preflight', 'SURVEYING:5.0'):
+                self.mission(state)
+                self.assertEqual(self.transmitted_status(), 8)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -124,7 +124,7 @@ class USVMavlinkRouterBridge(object):
         self._last_fcu_roundtrip_at = None
         self._mission_state_complete = False
         self._last_mission_seq = None
-        self._last_mission_state = None
+        self._last_fcu_mission_state = None
         self._last_mission_complete_statustext_at = None
         self._state_read_count = 0
         self._diag_last_report = time.monotonic()
@@ -206,7 +206,7 @@ class USVMavlinkRouterBridge(object):
         self._last_heartbeat = 0.0
         self._mission_state_complete = False
         self._last_mission_seq = None
-        self._last_mission_state = None
+        self._last_fcu_mission_state = None
         self._last_mission_complete_statustext_at = None
         # Keep pymavlink framing/parsing; replace its swallowed TCP errors and
         # single-send write at the actual byte boundary. The loop owns recovery.
@@ -631,7 +631,7 @@ class USVMavlinkRouterBridge(object):
                     code = self._MISSION_STATE_CODES['FAILED']
                     state_at = automation_at
                 elif (automation_fresh and getattr(self, '_automation_preflight_active', False)
-                        and state in ("IDLE", "HOLD_NO_MISSION", "SAMPLING", "PAUSED")):
+                        and state in ("IDLE", "HOLD_NO_MISSION", "SAMPLING", "PAUSED", "SURVEYING", "WAITING_STABLE")):
                     code = self._MISSION_STATE_CODES["WAITING_STABLE"]
                     state_at = automation_at
                 elif (automation_fresh and self._automation_paused
@@ -1030,7 +1030,7 @@ class USVMavlinkRouterBridge(object):
                     if msg.get_srcSystem() == self._sys_id and msg.get_srcComponent() == 1:
                         m_state = int(getattr(msg, "mission_state", 0) or 0)
                         seq = int(getattr(msg, "seq", 0) or 0)
-                        prev_state = getattr(self, "_last_mission_state", None)
+                        prev_state = getattr(self, "_last_fcu_mission_state", None)
                         settled_at = getattr(self, "_last_mission_complete_statustext_at", None)
                         if m_state == 5:
                             if not getattr(self, "_mission_state_complete", False):
@@ -1058,7 +1058,7 @@ class USVMavlinkRouterBridge(object):
                                     "fcu_mission_restarted",
                                 )
                         self._last_mission_seq = seq
-                        self._last_mission_state = m_state
+                        self._last_fcu_mission_state = m_state
                 except Exception:
                     pass
                 continue

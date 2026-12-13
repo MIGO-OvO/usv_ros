@@ -160,7 +160,6 @@ DEFAULT_MAPPING_PROFILE = {
     "survey_min_distance_m": 5.0,
     "survey_min_speed_mps": 0.0,
     "survey_max_speed_mps": 0.0,
-    "survey_require_valid_spectrometer": True,
     "survey_max_position_age_s": 2.0,
     "survey_continuous_mode": True,
     "survey_reaction_lag_s": 0.0,
@@ -702,10 +701,6 @@ def normalize_mapping_profile_config(config):
         "survey_min_distance_m": fnum("survey_min_distance_m"),
         "survey_min_speed_mps": min_speed,
         "survey_max_speed_mps": max_speed,
-        "survey_require_valid_spectrometer": _bool_or_default(
-            raw.get("survey_require_valid_spectrometer", DEFAULT_MAPPING_PROFILE["survey_require_valid_spectrometer"]),
-            DEFAULT_MAPPING_PROFILE["survey_require_valid_spectrometer"],
-        ),
         "survey_max_position_age_s": fnum("survey_max_position_age_s"),
         "survey_continuous_mode": _bool_or_default(
             raw.get("survey_continuous_mode", DEFAULT_MAPPING_PROFILE["survey_continuous_mode"]),
@@ -3946,9 +3941,13 @@ class WebConfigServer(object):
         )
 
     def _survey_status_snapshot(self):
+        mission_upper = str(self.mission_status or "").upper()
         return {
             "mission_status": self.mission_status,
-            "surveying": str(self.mission_status or "").upper().startswith("SURVEYING"),
+            "surveying": (
+                mission_upper.startswith("SURVEYING")
+                or mission_upper.startswith("WAITING_STABLE:SURVEY_PREFLIGHT")
+            ),
             "trigger_status": dict(self.latest_trigger_status),
             "last_gate": dict(self.latest_survey_gate) if isinstance(self.latest_survey_gate, dict) else None,
             "last_sample_done_at": self.latest_survey_sample_done_at,

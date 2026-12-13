@@ -331,7 +331,8 @@ class AutomationPreflight:
                     return False
         return False
 
-    def run(self, motors, zeros, policy, precision, injection, keep_running_check=None):
+    def run(self, motors, zeros, policy, precision, injection, keep_running_check=None,
+            spectro_prepare=None, measurement_wait=None):
         # Ordered firmware text processing drains previous command replies.
         pid_reply = self.command('PIDQUERY', 'PIDPARAM:')
         if policy['separation_turns'] > 0:
@@ -359,6 +360,9 @@ class AutomationPreflight:
                 # Managed acquisition owns injection from this point. Confirm OFF
                 # before preparation even if a previous/manual output was left on.
                 self.command('PUMP:OFF', 'PUMP_OK:OFF')
+        if spectro_prepare:
+            self.stage('spectro_start')
+            spectro_prepare()
         self.stage('checking', oil_axis=policy['oil_axis'])
         self.home(motors, zeros, precision)
         self.stage('compensating')
@@ -414,6 +418,9 @@ class AutomationPreflight:
                 self.changed.wait(min(0.05, max(0.0, deadline - time.monotonic())))
                 self.changed.clear()
         self._check()
+        if measurement_wait:
+            self.stage('spectro_wait')
+            measurement_wait()
         # Last gate before formal acquisition: real data and a baseline for the
         # current session. Nothing above this point may depend on measurement.
         self.stage('verifying')

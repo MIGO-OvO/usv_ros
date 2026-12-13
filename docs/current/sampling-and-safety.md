@@ -20,10 +20,10 @@ Web 自动化页面修改全局配置、启动前准备、序列步骤或航点�
 
 | 分组 | 参数 |
 |---|---|
-| 泵控与分光 | `pump_port`、`pump_baudrate`、`pump_timeout`、`pid_mode`、`pid_precision`、`spectro_sample_wait_timeout`、`spectro_stale_stop_timeout` |
+| 泵控与分光 | `pump_port`、`pump_baudrate`、`pump_timeout`、`pid_mode`、`pid_precision`、`spectro_sample_wait_timeout`、`spectro_stale_stop_timeout`、`survey_spectro_attempts`、`survey_spectro_attempt_timeout_s`、`survey_spectro_fresh_window_s`、`survey_auto_baseline_window_s`、`survey_auto_baseline_max_rsd` |
 | Web 与数据 | `web_host`、`web_port`、`web_ui`、`data_dir` |
 | MAVROS | `enable_mavros`、`mavros_fcu_url`、`mavros_gcs_url`、`mavros_tgt_system`、`mavros_tgt_component`、`mavros_fcu_protocol`、`mavros_respawn` |
-| 采样与走航 | `mavros_timeout`、`hold_settle_time`、`stable_check_timeout`、`stable_speed_threshold`、`stable_yaw_rate_threshold`、`sampling_retry_count`、`sampling_on_fail`、`survey_interval_s`、`survey_min_distance_m`、`survey_min_speed_mps`、`survey_max_speed_mps`、`survey_require_valid_spectrometer`、`survey_max_position_age_s`、`sampling_max_position_age_s` |
+| 采样与走航 | `mavros_timeout`、`hold_settle_time`、`stable_check_timeout`、`stable_speed_threshold`、`stable_yaw_rate_threshold`、`sampling_retry_count`、`sampling_on_fail`、`survey_interval_s`、`survey_min_distance_m`、`survey_min_speed_mps`、`survey_max_speed_mps`、`survey_max_position_age_s`、`sampling_max_position_age_s`（`survey_require_valid_spectrometer` 已废弃） |
 | MAVLink bridge | `mavlink_source_system`、`mavlink_source_component`、`mavlink_router_url` |
 | 节点开关 | `enable_pump`、`enable_web`、`enable_system_health`、`enable_lab_sim`、`enable_mavlink_trigger`、`enable_mavlink_bridge` |
 
@@ -45,7 +45,7 @@ roslaunch usv_ros usv_bringup.launch \
 1. 扫描本次 steps 中 `enable: "E"` 的 X/Y/Z/A 轴（含连续转动步骤）；启用受管进样泵时：默认 `keep_running=False` 先确认进样泵处于 OFF；若任务级连续进样会话已启用且未发生手动关泵覆盖（`keep_running=True`，且启动与进样阶段前二次核验 `_is_mission_injection_keep_running_valid` 通过），先发送只读 `PUMP:STATUS`（必须回显 `PUMP_STATUS:ON,SPD=<speed>` 且转速匹配）再跳过 `PUMP:OFF` 并按已运行时长折算剩余 `lead_time_s`；若状态查询失败、缺失 `SPD=`、实际 `OFF`、转速不匹配或任务会话已失效，则回退确认/重启进样泵并在放行采样前补足完整 `lead_time_s`（且上轮保留清理若查得 `PUMP:STATUS` 异常会清零起始计时）。
 2. 各相关轴以最短路径回到已保存的相对零点，随后全部正转 360° 补偿液体位移。每步发送相对角度 `R` 指令并等待匹配的 `PID_START`、`CMD_OK` 和各轴 `PID_DONE`，不发送归绝对 0° 的 `CAL`，也不改写零点文件。归位、360° 补偿和油相分隔固定使用 0.1° 定位容差（覆盖 MT6701 14-bit 约 0.022° 量化步长与少量噪声），正式步骤仍使用用户配置的 PID 精度。
 3. 若配置了油相分隔圈数（`0.01~10` 圈，默认 `0` 表示跳过），油相轴一次发送总角度的相对 `R/PID` 指令（例如 A 轴 5 圈发送一次 `AEFR1800.000P0.1`，不发送开环 `J` 指令）。ROS 启动时通过 `PIDQUERY` 读取设备实际 PID 速度上下限（固件 `out_min` 范围 `0.1~5` rpm，`out_max` 范围 `1~20` rpm，默认 `1/6` rpm），不覆盖设备 PID 参数。行程中需在 120 秒内累计至少 0.1° 的净正向进展，进入剩余 10° 或收到 `PID_SETTLE` 后切入收敛阶段不再要求净正向推进，完成后核验解环累计行程，主机容差为 `min(0.5°, 总角度 × 5%)`。
-4. 按进样策略启动或沿用进样泵，确认 `PUMP_OK:SET=…,ON` 并等待剩余或完整 lead time，之后正式启动采样步骤。QGC 手动点采样沿用 Web 全局步骤和自动进样策略的 `speed`（缺省时用 `default_speed`；`mission_injection_start` 缺省回退至 `inject_pump_speed` 或 `60`）；Survey 默认开启连续走航模式（`survey_continuous_mode=True`，可在 Web 设置页“走航门控配置”开关切换：`loop_count=0`、`stop_on_finish=False`，跳过最小距离与速度上下限门控，仅做一次 Preflight 后无限循环并由 `31015/31016` 控制启停），旧间隔模式（`survey_continuous_mode=False`）按航点/时间间隔分轮采样并在采样间隔期间关闭进样（AUTO 任务连续进样会话除外）。
+4. 按进样策略启动或沿用进样泵，确认 `PUMP_OK:SET=…,ON` 并等待剩余或完整 lead time。若本次由走航触发（`spectrometer_autostart=True`），Preflight 在 `spectro_start` 阶段自动检查/启动分光，在 `spectro_wait` 阶段按宽松窗口 `survey_spectro_fresh_window_s`（默认 5 秒）等待有效测量帧，若无有效基线则取当前 `survey_auto_baseline_window_s`（默认 10 秒）内非饱和稳定帧（RSD ≤ `survey_auto_baseline_max_rsd`）均值自动设为基线；失败时自动重试重启分光（最多 `survey_spectro_attempts` 次），耗尽后才以 `spectrometer_not_ready` 终止。之后正式启动采样步骤。QGC 手动点采样沿用 Web 全局步骤和自动进样策略的 `speed`（缺省时用 `default_speed`；`mission_injection_start` 缺省回退至 `inject_pump_speed` 或 `60`）；Survey 默认开启连续走航模式（`survey_continuous_mode=True`，可在 Web 设置页“走航门控配置”开关切换：`loop_count=0`、`stop_on_finish=False`，跳过最小距离、速度上下限与旧分光前置门控，仅做一次 Preflight 后无限循环并由 `31015/31016` 控制启停），旧间隔模式（`survey_continuous_mode=False`）按航点/时间间隔分轮采样并在采样间隔期间关闭进样（AUTO 任务连续进样会话除外）。
 
 ### Plan A 任务级连续进样泵（AUTO 航线）
 

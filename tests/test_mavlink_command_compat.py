@@ -1235,7 +1235,7 @@ class MavlinkCommandCompatibilityTests(unittest.TestCase):
         self.assertEqual(payload["waypoint_seq"], 3)
         self.assertAlmostEqual(node._last_survey_sample_position["lat"], 30.0001)
 
-    def test_survey_gate_skips_invalid_spectrometer_when_required(self):
+    def test_survey_gate_ignores_legacy_spectrometer_flag_for_autostart(self):
         module = _load_script("mavlink_trigger_node_survey_gate_spectrometer_test", "scripts/mavlink_trigger_node.py")
         node = self._make_survey_gate_node(module, {
             "survey_sampling": {
@@ -1246,10 +1246,11 @@ class MavlinkCommandCompatibilityTests(unittest.TestCase):
 
         result = node._start_survey_sample_once(node._load_config())
 
-        self.assertEqual(result, "skipped")
-        self.assertFalse(node.is_sampling)
-        self.assertEqual(node.steps_pub.messages, [])
-        self.assertEqual(node.status_pub.messages[-1].data, "survey_gate_skipped:spectrometer_invalid")
+        self.assertEqual(result, "started")
+        self.assertTrue(node.is_sampling)
+        self.assertEqual(len(node.steps_pub.messages), 1)
+        payload = json.loads(node.steps_pub.messages[-1].data)
+        self.assertTrue(payload["spectrometer_autostart"])
 
     def test_bringup_launch_exposes_survey_gate_defaults(self):
         launch_text = (REPO_ROOT / "launch" / "usv_bringup.launch").read_text(encoding="utf-8")

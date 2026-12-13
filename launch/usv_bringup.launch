@@ -25,6 +25,11 @@
     <arg name="pid_precision" default="0.1" />
     <arg name="spectro_sample_wait_timeout" default="10.0" />
     <arg name="spectro_stale_stop_timeout" default="10.0" />
+    <arg name="survey_spectro_attempts" default="3" />
+    <arg name="survey_spectro_attempt_timeout_s" default="25.0" />
+    <arg name="survey_spectro_fresh_window_s" default="5.0" />
+    <arg name="survey_auto_baseline_window_s" default="10.0" />
+    <arg name="survey_auto_baseline_max_rsd" default="0.02" />
 
     <!-- 分光检测器参数已并入 pump_control_node，通过 usv_params.yaml 下发 -->
 
@@ -99,6 +104,11 @@
         <param name="pid_precision" value="$(arg pid_precision)" />
         <param name="spectro_sample_wait_timeout" value="$(arg spectro_sample_wait_timeout)" />
         <param name="spectro_stale_stop_timeout" value="$(arg spectro_stale_stop_timeout)" />
+        <param name="survey_spectro_attempts" value="$(arg survey_spectro_attempts)" />
+        <param name="survey_spectro_attempt_timeout_s" value="$(arg survey_spectro_attempt_timeout_s)" />
+        <param name="survey_spectro_fresh_window_s" value="$(arg survey_spectro_fresh_window_s)" />
+        <param name="survey_auto_baseline_window_s" value="$(arg survey_auto_baseline_window_s)" />
+        <param name="survey_auto_baseline_max_rsd" value="$(arg survey_auto_baseline_max_rsd)" />
     </node>
 
     <!-- 分光功能已并入 pump_control_node -->

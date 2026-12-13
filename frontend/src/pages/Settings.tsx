@@ -59,7 +59,6 @@ interface MappingProfileConfig {
   survey_min_distance_m: number
   survey_min_speed_mps: number
   survey_max_speed_mps: number
-  survey_require_valid_spectrometer: boolean
   survey_continuous_mode: boolean
   survey_max_position_age_s: number
   survey_reaction_lag_s: number
@@ -118,7 +117,6 @@ const DEFAULT_MAPPING_PROFILE: MappingProfileConfig = {
   survey_min_distance_m: 5.0,
   survey_min_speed_mps: 0.0,
   survey_max_speed_mps: 0.0,
-  survey_require_valid_spectrometer: true,
   survey_continuous_mode: true,
   survey_max_position_age_s: 5.0,
   survey_reaction_lag_s: 0.0,
@@ -525,12 +523,6 @@ export default function Settings() {
                         <Label>油相推送转速 (RPM，0=沿用间隔转速)</Label>
                         <Input type="number" min="0" max="20" step="0.1" value={mappingProfile.survey_tail_flush_rpm} onChange={e => setMappingNumber('survey_tail_flush_rpm', e.target.value)} />
                     </div>
-                    <label className="flex items-center justify-between gap-3 rounded-md border bg-background/60 p-3 text-sm sm:border-0 sm:bg-transparent sm:p-0">
-                        <span>
-                          <span className="font-medium block">需要有效分光</span>
-                        </span>
-                        <Switch checked={mappingProfile.survey_require_valid_spectrometer} onCheckedChange={v => setMappingProfile(p => ({ ...p, survey_require_valid_spectrometer: v }))} />
-                    </label>
                     <label className="flex items-center justify-between gap-3 rounded-md border bg-background/60 p-3 text-sm sm:border-0 sm:bg-transparent sm:p-0">
                         <span>
                           <span className="font-medium block">连续走航模式</span>

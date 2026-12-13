@@ -100,7 +100,6 @@ interface MappingProfileConfig {
   survey_min_distance_m?: number
   survey_min_speed_mps?: number
   survey_max_speed_mps?: number
-  survey_require_valid_spectrometer?: boolean
   survey_max_position_age_s?: number
 }
 
@@ -1085,10 +1084,6 @@ export default function MapPage() {
                 <span>速度范围</span>
                 <span className="text-right font-mono">
                   {formatNumber(surveyStatus?.mapping_profile?.survey_min_speed_mps, 2)}-{formatNumber(surveyStatus?.mapping_profile?.survey_max_speed_mps, 2)} m/s
-                </span>
-                <span>分光门控</span>
-                <span className="text-right">
-                  {surveyStatus?.mapping_profile?.survey_require_valid_spectrometer ? '需要有效分光' : '分光可选'}
                 </span>
               </div>
             </CardContent>

@@ -196,7 +196,7 @@ class StopAndSurveyRaceTests(unittest.TestCase):
                 patch.object(self.trigger_module.rospy, 'is_shutdown', side_effect=lambda: bool(restarted)):
             self.trigger._survey_loop(*old_args)
         self.assertTrue(self.trigger._survey_active)
-        self.assertEqual(self.trigger.current_mission_state, self.trigger_module.MissionState.SURVEYING)
+        self.assertEqual(self.trigger.current_mission_state, self.trigger_module.MissionState.WAITING_STABLE)
 
     def test_sub_encoder_precision_does_not_timeout_any_preflight_pid_phase(self):
         quantum = 360 / 16384

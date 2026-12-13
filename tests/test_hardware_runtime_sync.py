@@ -794,7 +794,7 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
         self.assertEqual(saved["survey_min_speed_mps"], 0.25)
         self.assertEqual(saved["survey_max_speed_mps"], 1.8)
         self.assertNotIn("survey_require_gps", saved)
-        self.assertTrue(saved["survey_require_valid_spectrometer"])
+        self.assertNotIn("survey_require_valid_spectrometer", saved)
         self.assertEqual(saved["survey_max_position_age_s"], 4.0)
 
     def test_web_structured_automation_status_controls_voltage_recording(self):
