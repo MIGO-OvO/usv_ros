@@ -13,6 +13,53 @@ InjectionPreflightSpec = namedtuple(
 )
 
 
+def normalize_calibration_axes(raw):
+    if raw is None:
+        return list(AXES)
+    if isinstance(raw, bool):
+        raise ValueError('pump_settings.calibration_axes must be a list or string of X/Y/Z/A')
+    if isinstance(raw, str):
+        items = [ch for ch in raw.strip().upper() if ch not in (' ', ',', ';')]
+    elif isinstance(raw, (list, tuple)):
+        items = []
+        for item in raw:
+            if not isinstance(item, str) or isinstance(item, bool):
+                raise ValueError('pump_settings.calibration_axes must contain axis names X/Y/Z/A')
+            token = item.strip().upper()
+            if token:
+                items.append(token)
+    else:
+        raise ValueError('pump_settings.calibration_axes must be a list of X/Y/Z/A')
+    seen = set()
+    for token in items:
+        if token not in AXES:
+            raise ValueError('Unknown calibration axis: %s' % token)
+        seen.add(token)
+    ordered = [axis for axis in AXES if axis in seen]
+    if not ordered:
+        raise ValueError('pump_settings.calibration_axes must include at least one axis')
+    return ordered
+
+
+def decode_calibration_axes_param(param1):
+    if param1 is None:
+        return None
+    if isinstance(param1, bool):
+        raise ValueError('calibration param1 must be a number')
+    try:
+        value = float(param1)
+    except (TypeError, ValueError):
+        raise ValueError('calibration param1 must be numeric')
+    if not math.isfinite(value) or value < 0 or abs(value - round(value)) > 1e-6:
+        raise ValueError('calibration param1 must be an integer bitmask in 0..15')
+    mask = int(round(value))
+    if mask > 15:
+        raise ValueError('calibration param1 must be in 0..15')
+    if mask == 0:
+        return None
+    return ''.join(axis for bit, axis in enumerate(AXES) if mask & (1 << bit))
+
+
 def normalize_preflight(raw):
     if not isinstance(raw, dict):
         raise ValueError('preflight must be an object')

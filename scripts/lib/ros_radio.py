@@ -30,6 +30,7 @@ GET_PATHS = frozenset((
     '/api/config', '/api/pid/config', '/api/calibration/offsets',
     '/api/presets/auto', '/api/waypoint-sampling', '/api/manual/status',
     '/api/hardware/config', '/api/hardware/serial-ports',
+    '/api/lab/config',
     '/api/diagnostics/link', '/api/diagnostics/system',
     '/api/diagnostics/events', '/api/diagnostics/history',
 ))
@@ -43,6 +44,7 @@ POST_PATHS = frozenset((
     '/api/injection-pump/status', '/api/injection-pump/on',
     '/api/injection-pump/off', '/api/injection-pump/set',
     '/api/hardware/config', '/api/hardware/test-pump-port',
+    '/api/lab/config',
     '/api/hardware/apply', '/api/diagnostics/link/reconnect',
 ))
 

@@ -131,6 +131,9 @@ TERMINAL_REASONS = {
 # Serial, watchdog, owner and calibration faults must keep their own recovery.
 RECOVERABLE_FAULTS = {
     'cleanup_failed',
+    'pid_fail',
+    'pid_timeout',
+    'calibration_timeout',
     'spectrometer_i2c_error',
     'spectrometer_not_configured',
     'spectrometer_saturated',
@@ -2514,6 +2517,8 @@ class PumpControlNode(object):
                 if self._calibration is not calibration or not calibration['active']:
                     return
                 reason = exc.reason if isinstance(exc, PreflightError) else 'calibration_failed'
+                rospy.logerr('Calibration failed: axes=%s reason=%s detail=%s',
+                             calibration.get('axes'), reason, str(exc))
                 calibration['stopping'] = True
                 self._end_calibration('failed', reason)
                 calibration['error'] = str(exc)

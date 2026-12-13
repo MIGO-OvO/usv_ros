@@ -124,7 +124,10 @@ from scripts.lib.sample_recording.naming import (
 )
 from scripts.lib.sample_recording.record import bind_web_context, freeze_position, navsat_position, position_local_age_s, finite
 from scripts.lib.gps_diagnostics import diagnose
-from scripts.lib.automation_preflight import DEFAULT_PREFLIGHT, normalize_preflight, calibrated_offsets, relative_angles
+from scripts.lib.automation_preflight import (
+    DEFAULT_PREFLIGHT, normalize_preflight, normalize_calibration_axes,
+    calibrated_offsets, relative_angles,
+)
 from scripts.lib.sample_recording.downsampling import MinMaxSeries
 from scripts.lib.runtime_hardware import hardware_to_pump_runtime_params
 
@@ -1631,6 +1634,7 @@ DEFAULT_CONFIG = {
         "pid_mode": True,
         "pid_precision": 0.1,
         "default_speed": 60,
+        "calibration_axes": ["X", "Y", "Z", "A"],
         "preflight": dict(DEFAULT_PREFLIGHT),
         "injection_pump_policy": {
             "mode": "manual",
@@ -1896,6 +1900,7 @@ class ConfigManager(object):
             default_speed=base.get('default_speed', 60),
         )
         base['preflight'] = normalize_preflight(base.get('preflight', {}))
+        base['calibration_axes'] = normalize_calibration_axes(base.get('calibration_axes'))
         return base
 
     @staticmethod
@@ -5880,9 +5885,16 @@ class WebConfigServer(object):
                     getattr(self, 'automation_running', False)
                     or getattr(self, 'automation_paused', False)):
                 return jsonify({"success": False, "message": "自动采样运行或暂停中，不能运动回零"}), 409
-            motors = ''.join(dict.fromkeys(
-                ch for ch in clean_string(data.get('motors', 'XYZA'), 'XYZA', 4).upper() if ch in 'XYZA'
-            ))
+            raw_motors = data.get('motors')
+            if isinstance(raw_motors, str) and raw_motors.strip():
+                motors = ''.join(dict.fromkeys(
+                    ch for ch in clean_string(raw_motors, '', 4).upper() if ch in 'XYZA'
+                ))
+            elif raw_motors is None or (isinstance(raw_motors, str) and not raw_motors.strip()):
+                configured_axes = (self.config_manager.get().get('pump_settings') or {}).get('calibration_axes')
+                motors = ''.join(normalize_calibration_axes(configured_axes))
+            else:
+                motors = ''
             if not motors:
                 return jsonify({"success": False, "message": "校准电机无效"}), 400
 

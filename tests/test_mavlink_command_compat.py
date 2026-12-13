@@ -1321,6 +1321,49 @@ class MavlinkCommandCompatibilityTests(unittest.TestCase):
         self.assertEqual(node.current_sampling_context["retry_count"], 0)
         self.assertEqual(calls, [(7, 0, "HOLD")])
 
+    def test_bridge_publishes_usv_lab_when_protocol_fresh_and_ros_radio_allows_lab_config(self):
+        bridge_mod = _load_script("bridge_usv_lab_test", "scripts/usv_mavlink_router_bridge.py")
+        from types import SimpleNamespace
+        from scripts.lib import ros_radio
+
+        self.assertTrue(ros_radio.allowed("GET", "/api/lab/config"))
+        self.assertTrue(ros_radio.allowed("POST", "/api/lab/config"))
+
+        bridge = bridge_mod.USVMavlinkRouterBridge.__new__(bridge_mod.USVMavlinkRouterBridge)
+        bridge._lock = threading.Lock()
+        bridge._boot_monotonic = time.monotonic() - 10.0
+        bridge._pkt_count = 0
+        bridge._protocol_at = None
+        bridge._protocol_version = 0
+        bridge._lab_mode = 0.0
+        bridge._ads_state = 0.0
+        bridge._diag_tx_total = 0
+        bridge._diag_tx_named = 0
+        bridge._measurement_timeout = 3.0
+        bridge.calibration_file = "/nonexistent/calibration.json"
+        bridge._field_received_at = {}
+        mav = RecordingMav()
+        bridge._conn = SimpleNamespace(mav=mav)
+        bridge._mav_send_with_retry = lambda sender, _label: (sender(), True)[1]
+
+        msg = bridge_mod.String()
+        msg.data = json.dumps({
+            "version": 1,
+            "executor": "0123456789abcdef0123456789abcdef",
+            "tcp_session": 7,
+            "source_monotonic": time.monotonic(),
+            "lab_mode": 2,
+        })
+        bridge._protocol_cb(msg)
+        bridge._send_payload(
+            voltage=0.0, absorbance=0.0, angles={"X": 0.0, "Y": 0.0, "Z": 0.0, "A": 0.0},
+            status=0, automation_step=0.0, automation_total=0.0, current_loop=0.0,
+            total_loops=0.0, sample_count=0.0, pid_error=0.0, pid_mode=0.0,
+            baseline_set=0.0, reference_voltage=0.0, baseline_voltage=0.0,
+            spectrometer_valid=0.0,
+        )
+        self.assertAlmostEqual(dict(mav.named_values)["USV_LAB"], 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

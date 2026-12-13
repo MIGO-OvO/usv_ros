@@ -196,6 +196,62 @@ class CalibrationLifecycleTests(unittest.TestCase):
         bridge._mission_status_cb(message)
         self.assertEqual(bridge._status_code, 4)
 
+    def test_axis_failure_confirmed_stop_clears_fault_and_preserves_spectro(self):
+        self.node.spectro_state = 'acquiring'
+        self.node._ads_state = 3
+        self.start('YZA')
+        self.node._on_text_received('PID_FAIL:Y=SENSOR_ERR')
+        self.node._calibration_thread.join(2)
+        self.assertEqual(self.node._calibration['outcome'], 'failed')
+        self.assertEqual(self.node._calibration['reason'], 'pid_fail')
+        self.assertFalse(self.node._calibration['cleanup_failed'])
+        self.assertIsNone(self.node._controller_fault)
+        self.assertEqual(self.node.spectro_state, 'acquiring')
+        self.assertEqual(self.node._ads_state, 3)
+
+    def test_calibration_timeout_confirmed_stop_clears_controller_fault(self):
+        self.start('YZA')
+        self.node._calibration['deadline'] = time.monotonic() - 1
+        self.node._check_calibration()
+        self.node._calibration_thread.join(2)
+        self.assertEqual(self.node._calibration['reason'], 'calibration_timeout')
+        self.assertFalse(self.node._calibration['cleanup_failed'])
+        self.assertIsNone(self.node._controller_fault)
+
+    def test_axis_failure_unconfirmed_stop_keeps_fault_latched(self):
+        self.start('YZA')
+        self.node._confirm_all_outputs_stopped = lambda: False
+        self.node._on_text_received('PID_FAIL:Y=SENSOR_ERR')
+        self.node._calibration_thread.join(2)
+        self.assertTrue(self.node._calibration['cleanup_failed'])
+        self.assertIsNotNone(self.node._controller_fault)
+        self.assertIn(self.node._controller_fault, ('pid_fail', 'cleanup_failed'))
+
+    def test_31014_param1_bitmask_config_fallback_and_validation(self):
+        module = _load_script('calibration_mask_trigger', 'scripts/mavlink_trigger_node.py')
+        trigger = module.MAVLinkTriggerNode.__new__(module.MAVLinkTriggerNode)
+        trigger.is_sampling = False
+        trigger._command_context = module.threading.local()
+        trigger._load_config = lambda: {'pump_settings': {'calibration_axes': ['Y', 'Z', 'A']}}
+        trigger._get_default_config = lambda: {'pump_settings': {}}
+        trigger._publish_status = lambda *_args: None
+        calls = []
+        trigger._call_control_command = lambda action, payload=None: calls.append((action, dict(payload or {}))) or True
+
+        # param1=14 (0b1110 -> YZA)
+        self.assertTrue(trigger.handle_mavlink_command(module.CMD_CALIBRATE, param1=14.0))
+        self.assertEqual(calls[-1], ('calibration_start', {'axes': 'YZA'}))
+
+        # param1=0 -> falls back to pump_settings.calibration_axes
+        self.assertTrue(trigger.handle_mavlink_command(module.CMD_CALIBRATE, param1=0.0))
+        self.assertEqual(calls[-1], ('calibration_start', {'axes': 'YZA'}))
+
+        # Invalid masks must be rejected without calling calibration_start
+        for bad in (-1.0, 16.0, 1.5):
+            trigger._command_context.last_reason = ''
+            self.assertFalse(trigger.handle_mavlink_command(module.CMD_CALIBRATE, param1=bad))
+            self.assertEqual(trigger._command_context.last_reason, 'invalid_calibration_axes')
+
 
 if __name__ == '__main__':
     unittest.main()

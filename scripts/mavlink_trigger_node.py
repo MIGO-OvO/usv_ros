@@ -63,6 +63,7 @@ from scripts.lib.sample_recording.record import (
 )
 from scripts.lib.sample_recording.naming import recording_name, sample_name_from_token
 from scripts.lib.payload_protocol import RequestLedger, SAFETY_COMMANDS, request_context
+from scripts.lib.automation_preflight import normalize_calibration_axes, decode_calibration_axes_param
 from scripts.lib.lab_sim.model_config import (
     Analyte,
     LabConfigV2,
@@ -1257,6 +1258,11 @@ class MAVLinkTriggerNode(object):
                 '' if active else calibration.get('outcome', ''), calibration.get('reason', ''),
                 attempt_id=calibration['attempt_id'], state='calibrating',
                 preflight_phase=calibration.get('phase', ''), cleanup_failed=bool(calibration.get('cleanup_failed')))
+            if not active and calibration.get('outcome') == 'failed' and calibration.get('error'):
+                attempt_id = calibration.get('attempt_id')
+                if getattr(self, '_reported_calibration_error_attempt', None) != attempt_id:
+                    self._reported_calibration_error_attempt = attempt_id
+                    self._publish_status('calibration_failed:' + str(calibration['error'])[:80])
         reported = data.get('sampling_context')
         if not isinstance(reported, dict):
             return
@@ -2427,7 +2433,22 @@ class MAVLinkTriggerNode(object):
             if self.is_sampling:
                 rospy.logwarn("Cannot calibrate while sampling is active")
                 return False
-            accepted = self._call_control_command('calibration_start')
+            try:
+                axes = decode_calibration_axes_param(param1)
+            except ValueError as exc:
+                rospy.logwarn("Invalid calibration axis mask %r: %s", param1, exc)
+                self._record_command_reason('invalid_calibration_axes')
+                return False
+            if axes is None:
+                config = self._load_config() or self._get_default_config()
+                configured_axes = (config.get('pump_settings') or {}).get('calibration_axes')
+                try:
+                    axes = ''.join(normalize_calibration_axes(configured_axes))
+                except ValueError as exc:
+                    rospy.logwarn("Invalid configured calibration_axes %r: %s", configured_axes, exc)
+                    self._record_command_reason('invalid_calibration_axes')
+                    return False
+            accepted = self._call_control_command('calibration_start', {'axes': axes})
             if accepted:
                 self._publish_status("calibrate_started")
             return accepted
@@ -3093,6 +3114,14 @@ class MAVLinkTriggerNode(object):
             message="Sampling triggered" if success else "Sampling already in progress"
         )
 
+    def _current_lab_mode_code(self):
+        config = self._load_config() or self._get_default_config()
+        lab = config.get('lab_mode', {}) if isinstance(config.get('lab_mode'), dict) else {}
+        if not lab.get('enabled', False):
+            return 0
+        data_source = str(lab.get('data_source', 'simulated') or 'simulated').strip().lower()
+        return 1 if data_source == 'real' else 2
+
     def run(self):
         """主循环。"""
         self._trigger_srv = rospy.Service('/usv/trigger_sampling', Trigger, self._trigger_srv_cb)
@@ -3172,8 +3201,13 @@ class MAVLinkTriggerNode(object):
             capability = String()
             # Request correlation is always available in memory; the journal is
             # optional diagnostics and cannot withdraw this capability.
-            capability.data = json.dumps({'version': 1, 'executor': self._executor_id,
-                                          'tcp_session': self._mavlink_tcp_session, 'source_monotonic': time.monotonic()})
+            capability.data = json.dumps({
+                'version': 1,
+                'executor': self._executor_id,
+                'tcp_session': self._mavlink_tcp_session,
+                'source_monotonic': time.monotonic(),
+                'lab_mode': self._current_lab_mode_code(),
+            })
             self._protocol_pub.publish(capability)
 
             rospy.logdebug_throttle(10, "Mode: %s, Armed: %s, Sampling: %s, Connected: %s, v=%.3f, yaw=%.3f",
