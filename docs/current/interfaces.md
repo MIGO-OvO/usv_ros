@@ -36,10 +36,6 @@
 | `/usv/payload_command` | `std_msgs/String` | pub/sub | 带执行实例关联的 QGC 命令 |
 | `/usv/mavlink_cmd_rx` | `std_msgs/Float32MultiArray` | pub/sub | 飞控内部事件及无关联兼容 STOP |
 | `/usv/mavlink_cmd_ack` | `std_msgs/Float32MultiArray` | pub/sub | trigger 请求 bridge 发送 `COMMAND_ACK` |
-| `/usv/lab_sim/command` | `std_msgs/String` | sub | 实验仿真控制（`config`/`start`/`stop`/`waypoints`） |
-| `/usv/lab_sim/status` | `std_msgs/String` | pub | 虚拟船位、航向与运行状态（latched） |
-| `/usv/lab_sim/waypoint_reached` | `std_msgs/String` | pub | 虚拟航点到达事件，不污染 `/mavros/mission/reached` |
-| `/usv/lab_sim/sample_event` | `std_msgs/String` | pub | 实验液滴采样明细（`event_id`、`droplets[]`、`mean`） |
 
 ### 主要 Service
 
@@ -112,9 +108,6 @@ export USV_WEB_CONTROL_TOKEN="<至少16字符的随机令牌>"
 | `GET /api/data/mission/<id>/csv`、`GET /api/data/mission/<id>/archive` | 低频任务摘要 CSV 与整任务 ZIP 归档（含 `raw.csv`、`track.csv`、`raw/gnss_track.jsonl`） |
 | `GET /api/data/mission/<id>/geojson`、`GET /api/data/mission/<id>/surface` | 污染物 GeoJSON 与 IDW surface（支持 `metric`、`size`、`power`、`download=true`） |
 | `GET /api/map/live` | 当前任务实时点位、轨迹、污染物 surface 与走航门控状态 |
-| `GET/POST /api/lab/config`、`GET /api/lab/status`、`POST /api/lab/start\|stop` | 实验仿真配置、状态与启停 |
-| `GET/POST /api/lab/water-area`、`POST /api/lab/mission` | 实验水域多边形与虚拟航线 |
-| `POST /api/lab/route/auto-scan`、`POST /api/lab/mission/import-qgc` | 弓字形扫描航线生成与飞控航点导入 |
 | `GET/POST /api/hardware/config`、`GET /api/hardware/serial-ports` | 硬件连接配置与串口枚举 |
 | `POST /api/hardware/test-pump-port`、`POST /api/hardware/apply` | 串口握手测试与配置热应用 |
 | `GET /api/logs/files`、`GET /api/logs/<filename>` | 运行日志查看 |

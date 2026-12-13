@@ -1,29 +1,15 @@
+"""WGS84 <-> GCJ-02 coordinate transformation utilities for map display."""
 from __future__ import annotations
 
 import math
-from typing import Final, NamedTuple, Optional, TypedDict, Union
+from typing import Final, NamedTuple, Optional, Union
 
-COORDINATE_SCHEMA_VERSION: Final = 2
 _GCJ_A: Final = 6378245.0
 _GCJ_EE: Final = 0.00669342162296594323
-_MEAN_EARTH_RADIUS_M: Final = 6371008.8
-_ENU_EARTH_RADIUS_M: Final = 6378137.0
 _INVERSE_ITERATIONS: Final = 12
 _INVERSE_TOLERANCE_DEG: Final = 1e-9
 
 CoordinateScalar = Union[int, float, str]
-
-
-class CoordinateDict(TypedDict):
-    lat: float
-    lng: float
-    alt: Optional[float]
-
-
-class CoordinatePairDict(TypedDict):
-    coordinate_schema_version: int
-    wgs84: CoordinateDict
-    gcj02: CoordinateDict
 
 
 class CoordinateError(ValueError):
@@ -43,49 +29,8 @@ class Coordinate(NamedTuple):
     lng: float
     alt: Optional[float] = None
 
-    def as_dict(self) -> CoordinateDict:
+    def as_dict(self) -> dict[str, Optional[float]]:
         return {"lat": self.lat, "lng": self.lng, "alt": self.alt}
-
-
-class LocalEnu(NamedTuple):
-    east_m: float
-    north_m: float
-    up_m: float = 0.0
-
-
-class CoordinateBounds(NamedTuple):
-    southwest: Coordinate
-    northeast: Coordinate
-
-    def contains(self, point: Coordinate) -> bool:
-        valid = _validated_coordinate(point)
-        return (
-            self.southwest.lat <= valid.lat <= self.northeast.lat
-            and self.southwest.lng <= valid.lng <= self.northeast.lng
-        )
-
-
-class CoordinatePair(NamedTuple):
-    coordinate_schema_version: int
-    wgs84: Coordinate
-    gcj02: Coordinate
-
-    @classmethod
-    def from_wgs84(cls, coordinate: Coordinate) -> CoordinatePair:
-        wgs84 = _validated_coordinate(coordinate)
-        return cls(COORDINATE_SCHEMA_VERSION, wgs84, wgs84_to_gcj02(wgs84))
-
-    @classmethod
-    def from_gcj02(cls, coordinate: Coordinate) -> CoordinatePair:
-        gcj02 = _validated_coordinate(coordinate)
-        return cls(COORDINATE_SCHEMA_VERSION, gcj02_to_wgs84(gcj02), gcj02)
-
-    def as_dict(self) -> CoordinatePairDict:
-        return {
-            "coordinate_schema_version": self.coordinate_schema_version,
-            "wgs84": self.wgs84.as_dict(),
-            "gcj02": self.gcj02.as_dict(),
-        }
 
 
 def _finite_float(value: CoordinateScalar, field: str) -> float:
@@ -115,21 +60,6 @@ def parse_coordinate(
 
 def _validated_coordinate(coordinate: Coordinate) -> Coordinate:
     return parse_coordinate(coordinate.lat, coordinate.lng, coordinate.alt)
-
-
-def parse_bounds(
-    southwest_lat: CoordinateScalar,
-    southwest_lng: CoordinateScalar,
-    northeast_lat: CoordinateScalar,
-    northeast_lng: CoordinateScalar,
-) -> CoordinateBounds:
-    southwest = parse_coordinate(southwest_lat, southwest_lng)
-    northeast = parse_coordinate(northeast_lat, northeast_lng)
-    if southwest.lat >= northeast.lat:
-        raise CoordinateError("bounds.latitude", "southwest must be south of northeast")
-    if southwest.lng >= northeast.lng:
-        raise CoordinateError("bounds.longitude", "southwest must be west of northeast")
-    return CoordinateBounds(southwest, northeast)
 
 
 def _outside_china(coordinate: Coordinate) -> bool:
@@ -235,46 +165,3 @@ def gcj02_to_wgs84(coordinate: Coordinate) -> Coordinate:
         ):
             break
     return _validated_coordinate(estimate)
-
-
-def haversine_m(start: Coordinate, end: Coordinate) -> float:
-    first = _validated_coordinate(start)
-    second = _validated_coordinate(end)
-    lat1 = math.radians(first.lat)
-    lat2 = math.radians(second.lat)
-    delta_lat = lat2 - lat1
-    delta_lng = math.radians(second.lng - first.lng)
-    haversine = (
-        math.sin(delta_lat / 2.0) ** 2
-        + math.cos(lat1) * math.cos(lat2) * math.sin(delta_lng / 2.0) ** 2
-    )
-    angle = 2.0 * math.atan2(math.sqrt(haversine), math.sqrt(1.0 - haversine))
-    return _MEAN_EARTH_RADIUS_M * angle
-
-
-def wgs84_to_local_enu(coordinate: Coordinate, origin: Coordinate) -> LocalEnu:
-    point = _validated_coordinate(coordinate)
-    reference = _validated_coordinate(origin)
-    mean_lat = math.radians((point.lat + reference.lat) / 2.0)
-    east_m = (
-        math.radians(point.lng - reference.lng)
-        * _ENU_EARTH_RADIUS_M
-        * math.cos(mean_lat)
-    )
-    north_m = math.radians(point.lat - reference.lat) * _ENU_EARTH_RADIUS_M
-    up_m = (point.alt or 0.0) - (reference.alt or 0.0)
-    return LocalEnu(east_m, north_m, up_m)
-
-
-def local_enu_to_wgs84(coordinate: LocalEnu, origin: Coordinate) -> Coordinate:
-    reference = _validated_coordinate(origin)
-    east_m = _finite_float(coordinate.east_m, "east_m")
-    north_m = _finite_float(coordinate.north_m, "north_m")
-    up_m = _finite_float(coordinate.up_m, "up_m")
-    lat = reference.lat + math.degrees(north_m / _ENU_EARTH_RADIUS_M)
-    mean_lat = math.radians((lat + reference.lat) / 2.0)
-    lng = reference.lng + math.degrees(
-        east_m / (_ENU_EARTH_RADIUS_M * math.cos(mean_lat))
-    )
-    alt = (reference.alt or 0.0) + up_m
-    return parse_coordinate(lat, lng, alt)

@@ -40,7 +40,6 @@ class ManualSamplingGPSPolicyTests(unittest.TestCase):
         for position in (None, dict(gps_position(), fix_status=-1), gps_position(age=3)):
             with self.subTest(position=position):
                 node = self.make_node({'require_gps': False}, position)
-                node._latest_lab_position = dict(gps_position(25, 110), position_source='lab_sim')
                 self.assertEqual(self.send_start(node), [31010.0, 0.0, 255.0, 190.0])
                 node._call_control_transaction.assert_called_once()
                 action, payload = node._call_control_transaction.call_args.args

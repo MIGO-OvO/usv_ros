@@ -245,47 +245,6 @@ def _load_script(module_name, relative_path):
     return module, publishers, string_cls
 
 
-def _coord_pair(lat, lng):
-    return {
-        "wgs84": {"lat": lat, "lng": lng},
-        "gcj02": {"lat": lat, "lng": lng},
-    }
-
-
-def _sample_event_payload(event_id="sample-t15", droplet_count=12):
-    droplets = []
-    for index in range(droplet_count):
-        droplets.append({
-            "droplet_index": index,
-            "offset_ms": index * 25,
-            "voltage": 2.5 + index * 0.01,
-            "absorbance": 0.12 + index * 0.001,
-            "truth_concentration": 1.7,
-            "estimated_concentration": 1.8,
-            "valid": True,
-            "saturated": False,
-            "noise_flags": [],
-        })
-    return {
-        "schema_version": 2,
-        "event_id": event_id,
-        "mode": "waypoint",
-        "route_ref": {"route_id": "route-t15", "waypoint_index": 2},
-        "position": {
-            "wgs84": {"lat": 30.0, "lng": 120.0, "alt": None},
-            "gcj02": {"lat": 30.0, "lng": 120.0, "alt": None},
-        },
-        "analyte_id": "nh3n",
-        "droplets": droplets,
-        "mean": 1.8,
-        "median": 1.8,
-        "standard_deviation": 0.03,
-        "valid_count": droplet_count,
-        "quality_flags": [],
-        "config_snapshot": {"schema_version": 2, "droplet_count": droplet_count},
-    }
-
-
 class HardwareRuntimeSyncTests(unittest.TestCase):
     def test_detector_default_i2c_mapping_matches_validated_firmware_defaults(self):
         pump_module, _, _ = _load_script(
@@ -624,105 +583,6 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
         self.assertEqual(len(server.data_manager.started), 1)
         self.assertEqual(server.data_manager.stopped, 1)
 
-    def test_survey_simulated_samples_stay_in_one_lab_surface_mission(self):
-        module, _, string_cls = _load_script(
-            "web_config_server_survey_lab_surface_test",
-            "scripts/web_config_server.py",
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_file = str(Path(tmpdir) / "sampling_config.json")
-
-            class TempConfigManager(module.ConfigManager):
-                def __init__(self, _config_file=config_file):
-                    super().__init__(_config_file)
-
-            module.ConfigManager = TempConfigManager
-            server = module.WebConfigServer(standalone=False)
-            server.data_manager = module.MissionDataManager(str(Path(tmpdir) / "missions"))
-
-            server._trigger_status_cb(string_cls("survey_started"))
-            for index, (lat, lng) in enumerate([(30.0, 120.0), (30.001, 120.0), (30.0, 120.001)]):
-                payload = _sample_event_payload("survey-%d" % index, droplet_count=12)
-                payload["mode"] = "survey"
-                payload["route_ref"] = {"route_id": "survey-route", "segment_index": index}
-                payload["position"]["wgs84"] = {"lat": lat, "lng": lng, "alt": None}
-                payload["position"]["gcj02"] = {"lat": lat, "lng": lng, "alt": None}
-                server._trigger_status_cb(string_cls("sampling_started"))
-                server._lab_sample_event_cb(string_cls(json.dumps(payload)))
-                server._trigger_status_cb(string_cls("sampling_stopped"))
-            server._trigger_status_cb(string_cls("survey_stopped"))
-            missions = server.data_manager.list_missions()
-
-        self.assertEqual(len(missions), 1)
-        self.assertEqual(missions[0]["point_count"], 3)
-        self.assertEqual(missions[0]["valid_surface_point_count"], 3)
-        self.assertTrue(missions[0]["surface_ready"])
-
-    def test_lab_virtual_waypoint_samples_stay_in_one_mission_until_lab_complete(self):
-        module, _, string_cls = _load_script(
-            "web_config_server_lab_virtual_recording_test",
-            "scripts/web_config_server.py",
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_file = str(Path(tmpdir) / "sampling_config.json")
-
-            class TempConfigManager(module.ConfigManager):
-                def __init__(self, _config_file=config_file):
-                    super().__init__(_config_file)
-
-            module.ConfigManager = TempConfigManager
-            server = module.WebConfigServer(standalone=False)
-            server.data_manager = module.MissionDataManager(str(Path(tmpdir) / "missions"))
-            server._lab_sim_status_cb(string_cls(json.dumps({
-                "running": True,
-                "lat": 30.0,
-                "lng": 120.0,
-                "mission": {
-                    "active": False,
-                    "total": 3,
-                    "target_seq": 0,
-                    "reached_count": 1,
-                    "completed": False,
-                    "waiting_sampling_done": True,
-                },
-            })))
-
-            for index, (lat, lng) in enumerate([(30.0, 120.0), (30.001, 120.0), (30.0, 120.001)]):
-                payload = _sample_event_payload("lab-wp-%d" % index, droplet_count=12)
-                payload["route_ref"] = {"route_id": "lab-route", "waypoint_index": index}
-                payload["position"]["wgs84"] = {"lat": lat, "lng": lng, "alt": None}
-                payload["position"]["gcj02"] = {"lat": lat, "lng": lng, "alt": None}
-                server._trigger_status_cb(string_cls("sampling_started"))
-                server._lab_sample_event_cb(string_cls(json.dumps(payload)))
-                server._trigger_status_cb(string_cls("sampling_stopped"))
-                server.lab_status["mission"].update({
-                    "active": index < 2,
-                    "reached_count": index + 1,
-                    "waiting_sampling_done": index < 2,
-                })
-
-            self.assertTrue(server._data_recording_active())
-            server._lab_sim_status_cb(string_cls(json.dumps({
-                "running": False,
-                "lat": 30.0,
-                "lng": 120.001,
-                "mission": {
-                    "active": False,
-                    "total": 3,
-                    "target_seq": None,
-                    "reached_count": 3,
-                    "completed": True,
-                    "waiting_sampling_done": False,
-                },
-            })))
-            missions = server.data_manager.list_missions()
-
-        self.assertEqual(len(missions), 1)
-        self.assertEqual(missions[0]["point_count"], 3)
-        self.assertEqual(missions[0]["valid_surface_point_count"], 3)
-
     def test_web_live_map_exposes_survey_gate_status(self):
         module, _, string_cls = _load_script(
             "web_config_server_survey_gate_status_test",
@@ -1021,101 +881,6 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
         self.assertFalse(engine._thread.is_alive())
         self.assertEqual(finished_running, [False])
 
-    def test_lab_simulator_integrates_straight_turn_stop_and_reset(self):
-        module = _load_script(
-            "lab_sim_node_integrator_test",
-            "scripts/lab_sim_node.py",
-        )[0]
-
-        sim = module.LabSimulator({
-            "start_lat": 30.0,
-            "start_lng": 120.0,
-            "heading_deg": 0.0,
-            "max_speed_mps": 1.0,
-            "wheel_base_m": 0.5,
-        })
-
-        sim.set_virtual_propulsion(1.0, 1.0)
-        straight = sim.step(2.0)
-        sim.set_virtual_propulsion(-0.5, 0.5)
-        turning = sim.step(1.0)
-        sim.set_virtual_propulsion(0.0, 0.0)
-        stopped = sim.step(1.0)
-        sim.reset()
-        reset = sim.snapshot()
-
-        self.assertGreater(straight["lat"], 30.0)
-        self.assertAlmostEqual(straight["lng"], 120.0, places=5)
-        self.assertGreater(turning["heading_deg"], straight["heading_deg"])
-        self.assertEqual(stopped["speed_mps"], 0.0)
-        self.assertEqual(reset["track_count"], 1)
-        self.assertEqual(reset["virtual_propulsion"]["left"], 0.0)
-        self.assertFalse(reset["virtual_propulsion"]["real_output_enabled"])
-
-    def test_lab_simulator_loads_mission_without_starting_and_starts_from_origin(self):
-        module = _load_script(
-            "lab_sim_node_start_origin_test",
-            "scripts/lab_sim_node.py",
-        )[0]
-
-        sim = module.LabSimulator({
-            "start_lat": 30.0,
-            "start_lng": 120.0,
-            "heading_deg": 0.0,
-            "max_speed_mps": 1.0,
-            "arrival_radius_m": 3.0,
-        })
-        loaded = sim.load_mission([
-            {"lat": 30.0, "lng": 120.0, "seq": 0},
-            {"lat": 30.0, "lng": 120.0002, "seq": 1},
-        ])
-        started = sim.start_mission()
-        after_step = sim.step(0.2)
-        arrivals = sim.drain_arrivals()
-
-        self.assertFalse(loaded["running"])
-        self.assertFalse(loaded["mission"]["active"])
-        self.assertAlmostEqual(started["lat"], 30.0)
-        self.assertAlmostEqual(started["lng"], 120.0)
-        self.assertTrue(after_step["mission"]["active"])
-        self.assertEqual(arrivals[0]["seq"], 0)
-        self.assertEqual(after_step["mission"]["target_seq"], 1)
-
-    def test_lab_simulator_guidance_heading_matches_east_and_north_motion(self):
-        module = _load_script(
-            "lab_sim_node_guidance_heading_test",
-            "scripts/lab_sim_node.py",
-        )[0]
-
-        east = module.LabSimulator({
-            "start_lat": 30.0,
-            "start_lng": 120.0,
-            "heading_deg": 90.0,
-            "max_speed_mps": 2.0,
-            "arrival_radius_m": 0.5,
-        })
-        east.load_mission([{"lat": 30.0, "lng": 120.001, "seq": 0}])
-        east.start_mission()
-        east_snapshot = east.step(1.0)
-
-        north = module.LabSimulator({
-            "start_lat": 30.0,
-            "start_lng": 120.0,
-            "heading_deg": 0.0,
-            "max_speed_mps": 2.0,
-            "arrival_radius_m": 0.5,
-        })
-        north.load_mission([{"lat": 30.001, "lng": 120.0, "seq": 0}])
-        north.start_mission()
-        north_snapshot = north.step(1.0)
-
-        self.assertGreater(east_snapshot["lng"], 120.0)
-        self.assertAlmostEqual(east_snapshot["lat"], 30.0, places=5)
-        self.assertAlmostEqual(east_snapshot["heading_deg"], 90.0, delta=1.0)
-        self.assertGreater(north_snapshot["lat"], 30.0)
-        self.assertAlmostEqual(north_snapshot["lng"], 120.0, places=5)
-        self.assertAlmostEqual(north_snapshot["heading_deg"], 0.0, delta=1.0)
-
     def test_web_map_config_serves_offline_tile_proxy_without_amap_key(self):
         module, _, _ = _load_script(
             "web_config_server_map_config_test",
@@ -1191,7 +956,6 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
             client = server.app.test_client()
 
             response = client.get("/map")
-            lab_response = client.get("/lab")
             logo_response = client.get("/usv-logo.svg")
             missing_asset = client.get("/not-a-real-file.js")
             missing_api = client.get("/api/not-a-real-route")
@@ -1199,8 +963,6 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn(b'<div id="root">', response.data)
         self.assertIn("no-store", response.headers.get("Cache-Control", ""))
-        self.assertEqual(lab_response.status_code, 200)
-        self.assertIn(b'<div id="root">', lab_response.data)
         self.assertEqual(logo_response.status_code, 200)
         self.assertIn("image/svg+xml", logo_response.headers.get("Content-Type", ""))
         self.assertIn("no-store", logo_response.headers.get("Cache-Control", ""))
@@ -1531,86 +1293,6 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
         self.assertEqual(sync.get_json()["data"]["0"]["on_fail"], "HOLD")
         self.assertEqual(sync.get_json()["data"]["1"]["on_fail"], "LOITER")
 
-    def test_web_lab_config_round_trips_bounds_dwell_and_water_area(self):
-        module, _, _ = _load_script(
-            "web_config_server_lab_schema_test",
-            "scripts/web_config_server.py",
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_file = str(Path(tmpdir) / "sampling_config.json")
-
-            class TempConfigManager(module.ConfigManager):
-                def __init__(self, _config_file=config_file):
-                    super().__init__(_config_file)
-
-            module.ConfigManager = TempConfigManager
-            server = module.WebConfigServer(standalone=True)
-            client = server.app.test_client()
-
-            default_lab = client.get("/api/lab/config").get_json()["data"]
-            save_resp = client.post("/api/lab/config", json={
-                "enabled": True,
-                "sim": {"sample_dwell_s": "700"},
-                "pollution": {"value_min": "-2", "value_max": "-1"},
-                "water_area": {
-                    "enabled": True,
-                    "polygon": [
-                        _coord_pair(30.0, 120.0),
-                        _coord_pair(30.0, 120.1),
-                        _coord_pair(30.1, 120.1),
-                    ],
-                },
-            })
-            water_resp = client.get("/api/lab/water-area")
-
-        saved = save_resp.get_json()["data"]
-        self.assertEqual(default_lab["pollution"]["value_min"], 0.0)
-        self.assertEqual(default_lab["pollution"]["value_max"], 1.0)
-        self.assertEqual(default_lab["sim"]["sample_dwell_s"], 3.0)
-        self.assertEqual(default_lab["water_area"], {"enabled": False, "polygon": []})
-        self.assertEqual(save_resp.status_code, 200)
-        self.assertEqual(saved["pollution"]["value_min"], 0.0)
-        self.assertGreater(saved["pollution"]["value_max"], saved["pollution"]["value_min"])
-        self.assertEqual(saved["sim"]["sample_dwell_s"], 600.0)
-        self.assertEqual(water_resp.get_json()["data"], saved["water_area"])
-
-    def test_web_lab_simulated_voltage_records_lab_mode_from_async_writer(self):
-        module, _, string_cls = _load_script(
-            "web_config_server_lab_voltage_recording_test",
-            "scripts/web_config_server.py",
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_file = str(Path(tmpdir) / "sampling_config.json")
-
-            class TempConfigManager(module.ConfigManager):
-                def __init__(self, _config_file=config_file):
-                    super().__init__(_config_file)
-
-            module.ConfigManager = TempConfigManager
-            server = module.WebConfigServer(standalone=True)
-            server.data_manager = module.MissionDataManager(str(Path(tmpdir) / "missions"))
-            server._start_data_recording_if_needed(source="trigger")
-            mission_file = Path(server.data_manager.current_mission_file)
-
-            server.current_position = module.make_lab_position_snapshot(30.0, 120.0)
-            server.automation_running = True
-            server._voltage_cb(string_cls(json.dumps({
-                "voltage": 1.2,
-                "absorbance": 0.4,
-                "valid": True,
-                "baseline_set": True,
-            })))
-            server._record_latest_mission_point()
-            server._stop_data_recording_if_active()
-            persisted = json.loads(mission_file.read_text(encoding="utf-8"))
-
-        point = persisted["data_points"][-1]
-        self.assertTrue(point["lab_mode"])
-        self.assertEqual(point["position_source"], "lab_sim")
-        self.assertEqual(point["quality"]["position_source"], "lab_sim")
-
     def test_web_mission_plan_validate_rejects_bad_coordinate(self):
         module, _, _ = _load_script(
             "web_config_server_mission_plan_validate_test",
@@ -1712,15 +1394,8 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
             server.data_manager.add_data_point(
                 1.4,
                 0.5,
-                position={
-                    "wgs84": {"lat": 30.1, "lng": 120.1, "alt": 1.0},
-                    "gcj02": {"lat": 30.1, "lng": 120.1, "alt": 1.0},
-                    "position_source": "lab_sim",
-                    "lab_mode": True,
-                },
                 spectrometer_raw={"valid": True, "baseline_set": True},
                 pollution_metric=metric_config,
-                lab_mode=True,
             )
             client = server.app.test_client()
 
@@ -1772,9 +1447,8 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
         self.assertEqual(rows[0]["quality_flags"], "")
         self.assertEqual(rows[0]["valid_for_surface"], "true")
         self.assertEqual(rows[0]["excluded_reason"], "")
-        self.assertEqual(rows[1]["quality_flags"], "gps_invalid|lab_mode")
         self.assertEqual(rows[1]["valid_for_surface"], "false")
-        self.assertEqual(rows[1]["excluded_reason"], "lab_excluded")
+        self.assertEqual(rows[1]["excluded_reason"], "missing_gps")
 
     def test_web_pollutant_map_exports_have_download_headers(self):
         module, _, _ = _load_script(
@@ -1957,12 +1631,6 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
                 "gcj02": {"lat": 30.0035, "lng": 120.000, "alt": 0.0},
                 "position_source": "real",
             }, spectrometer_raw={"valid": True, "baseline_set": True}, pollution_metric=metric_config)
-            server.data_manager.add_data_point(1.0, 0.6, position={
-                "wgs84": {"lat": 30.004, "lng": 120.000, "alt": 0.0},
-                "gcj02": {"lat": 30.004, "lng": 120.000, "alt": 0.0},
-                "position_source": "lab_sim",
-                "lab_mode": True,
-            }, spectrometer_raw={"valid": True, "baseline_set": True}, pollution_metric=metric_config, lab_mode=True)
             server.data_manager.current_mission_data["data_points"].append({
                 "voltage": 1.0,
                 "absorbance": float("nan"),
@@ -1982,13 +1650,9 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
 
             geojson_response = client.get(f"/api/data/mission/{mission_id}/geojson?metric=concentration")
             response = client.get(f"/api/data/mission/{mission_id}/surface?metric=concentration&size=4")
-            include_lab_response = client.get(
-                f"/api/data/mission/{mission_id}/surface?metric=concentration&size=4&include_lab=true"
-            )
 
         geojson_payload = geojson_response.get_json()
         payload = response.get_json()
-        include_lab_payload = include_lab_response.get_json()
 
         self.assertEqual(geojson_response.status_code, 200)
         self.assertIn("features", geojson_payload["data"])
@@ -1997,8 +1661,6 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
         self.assertEqual(geojson_payload["data"]["meta"]["pollutant_name"], "COD")
         self.assertEqual(geojson_payload["data"]["meta"]["calibration_id"], "cal-surface-20260609")
         self.assertEqual(geojson_payload["data"]["meta"]["valid_surface_point_count"], 3)
-        self.assertEqual(geojson_payload["data"]["meta"]["excluded_reasons"]["lab_excluded"], 1)
-        self.assertEqual(geojson_payload["data"]["meta"]["include_lab"], False)
         self.assertEqual(geojson_payload["data"]["meta"]["idw"]["size"], module.DEFAULT_SURFACE_SIZE)
         self.assertAlmostEqual(geojson_payload["data"]["meta"]["idw"]["power"], 2.0)
         self.assertEqual(response.status_code, 200)
@@ -2016,27 +1678,16 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
         self.assertAlmostEqual(payload["data"]["min"], 0.1)
         self.assertAlmostEqual(payload["data"]["max"], 0.5)
         self.assertEqual(payload["data"]["point_count"], 3)
-        self.assertEqual(payload["data"]["excluded_count"], 6)
+        self.assertEqual(payload["data"]["excluded_count"], 5)
         self.assertEqual(payload["data"]["excluded_reasons"]["missing_gps"], 1)
         self.assertEqual(payload["data"]["excluded_reasons"]["spectrometer_invalid"], 1)
         self.assertEqual(payload["data"]["excluded_reasons"]["below_min_valid"], 1)
         self.assertEqual(payload["data"]["excluded_reasons"]["above_max_valid"], 1)
-        self.assertEqual(payload["data"]["excluded_reasons"]["lab_excluded"], 1)
         self.assertEqual(payload["data"]["excluded_reasons"]["non_finite_metric"], 1)
         self.assertEqual(payload["data"]["metric_label"], "COD")
         self.assertEqual(payload["data"]["unit"], "mg/L")
         self.assertEqual(payload["data"]["size"], 4)
         self.assertAlmostEqual(payload["data"]["power"], 2.0)
-        self.assertEqual(include_lab_response.status_code, 200)
-        self.assertTrue(include_lab_payload["data"]["valid"])
-        self.assertEqual(include_lab_payload["data"]["meta"]["include_lab"], True)
-        self.assertEqual(include_lab_payload["data"]["meta"]["valid_surface_point_count"], 4)
-        self.assertEqual(include_lab_payload["data"]["point_count"], 4)
-        self.assertEqual(include_lab_payload["data"]["excluded_count"], 5)
-        self.assertNotIn("lab_excluded", include_lab_payload["data"]["excluded_reasons"])
-        self.assertEqual(include_lab_payload["data"]["excluded_reasons"]["below_min_valid"], 1)
-        self.assertAlmostEqual(include_lab_payload["data"]["min"], 0.1)
-        self.assertAlmostEqual(include_lab_payload["data"]["max"], 0.6)
 
     def test_web_mission_list_and_detail_include_pollutant_summary(self):
         module, _, _ = _load_script(
@@ -2327,222 +1978,6 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
         self.assertEqual(surface["excluded_reasons"]["above_max_valid"], 1)
         self.assertEqual(surface["excluded_reasons"]["non_finite_metric"], 1)
 
-    def test_web_lab_config_api_and_sim_status_feed_live_map(self):
-        module, _, string_cls = _load_script(
-            "web_config_server_lab_api_test",
-            "scripts/web_config_server.py",
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_file = str(Path(tmpdir) / "sampling_config.json")
-
-            class TempConfigManager(module.ConfigManager):
-                def __init__(self, _config_file=config_file):
-                    super().__init__(_config_file)
-
-            module.ConfigManager = TempConfigManager
-            server = module.WebConfigServer(standalone=True)
-            client = server.app.test_client()
-
-            save_resp = client.post("/api/lab/config", json={
-                "enabled": True,
-                "bypass_pid_wait": True,
-                "position_source": "lab_sim",
-                "sim": {"start_lat": 30.0, "start_lng": 120.0, "max_speed_mps": 1.2},
-            })
-            get_resp = client.get("/api/lab/config")
-            start_resp = client.post("/api/lab/start")
-            server._lab_sim_status_cb(string_cls(json.dumps({
-                "running": True,
-                "lat": 30.0,
-                "lng": 120.0,
-                "heading_deg": 90.0,
-                "speed_mps": 0.5,
-                "virtual_propulsion": {"left": 0.5, "right": 0.5, "real_output_enabled": False},
-            })))
-            live_resp = client.get("/api/map/live")
-            stop_resp = client.post("/api/lab/stop")
-
-        self.assertEqual(save_resp.status_code, 200)
-        self.assertTrue(get_resp.get_json()["data"]["enabled"])
-        self.assertTrue(start_resp.get_json()["success"])
-        live = live_resp.get_json()["data"]
-        self.assertEqual(live["position"]["position_source"], "lab_sim")
-        self.assertTrue(live["position"]["lab_mode"])
-        self.assertEqual(live["lab_status"]["virtual_propulsion"]["left"], 0.5)
-        self.assertTrue(stop_resp.get_json()["success"])
-
-    def test_web_lab_sim_status_converts_wgs84_position_to_gcj02(self):
-        module, _, string_cls = _load_script(
-            "web_config_server_lab_gcj_status_test",
-            "scripts/web_config_server.py",
-        )
-        wgs_lat = 25.314167
-        wgs_lng = 110.412778
-        expected_gcj = module.wgs84_to_gcj02(wgs_lat, wgs_lng)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_file = str(Path(tmpdir) / "sampling_config.json")
-
-            class TempConfigManager(module.ConfigManager):
-                def __init__(self, _config_file=config_file):
-                    super().__init__(_config_file)
-
-            module.ConfigManager = TempConfigManager
-            server = module.WebConfigServer(standalone=True)
-            server.data_manager = module.MissionDataManager(str(Path(tmpdir) / "missions"))
-            server.data_manager.start_mission("lab")
-            client = server.app.test_client()
-
-            server._lab_sim_status_cb(string_cls(json.dumps({
-                "running": True,
-                "lat": wgs_lat,
-                "lng": wgs_lng,
-                "heading_deg": 45.0,
-                "speed_mps": 0.8,
-                "mission": {"active": True, "total": 2, "target_seq": 1, "reached_count": 1},
-            })))
-            server.data_manager.add_data_point(
-                1.2,
-                0.3,
-                position=server.current_position,
-                lab_mode=True,
-            )
-            lab_resp = client.get("/api/lab/status")
-            live_resp = client.get("/api/map/live")
-
-        lab_position = lab_resp.get_json()["data"]["position"]
-        live = live_resp.get_json()["data"]
-        live_position = live["position"]
-        track_position = live["track_points"][-1]
-        sample_point = live["data_points"][-1]
-        for position in (lab_position, live_position, track_position, sample_point):
-            self.assertAlmostEqual(position["wgs84"]["lat"], wgs_lat)
-            self.assertAlmostEqual(position["wgs84"]["lng"], wgs_lng)
-            self.assertAlmostEqual(position["gcj02"]["lat"], expected_gcj["lat"])
-            self.assertAlmostEqual(position["gcj02"]["lng"], expected_gcj["lng"])
-            self.assertNotAlmostEqual(position["gcj02"]["lat"], wgs_lat, places=5)
-            self.assertNotAlmostEqual(position["gcj02"]["lng"], wgs_lng, places=5)
-        self.assertEqual(live["lab_status"]["mission"]["target_seq"], 1)
-
-    def test_web_lab_status_exposes_completion_sampling_progress_and_signal(self):
-        module, _, string_cls = _load_script(
-            "web_config_server_lab_visibility_test",
-            "scripts/web_config_server.py",
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_file = str(Path(tmpdir) / "sampling_config.json")
-
-            class TempConfigManager(module.ConfigManager):
-                def __init__(self, _config_file=config_file):
-                    super().__init__(_config_file)
-
-            module.ConfigManager = TempConfigManager
-            server = module.WebConfigServer(standalone=True)
-            client = server.app.test_client()
-            client.post("/api/lab/config", json={
-                "enabled": True,
-                "data_source": "simulated",
-                "sim": {"sample_dwell_s": 4.5},
-            })
-
-            server._lab_sim_status_cb(string_cls(json.dumps({
-                "running": False,
-                "lat": 25.314167,
-                "lng": 110.412778,
-                "mission": {
-                    "active": False,
-                    "total": 2,
-                    "target_seq": None,
-                    "reached_count": 2,
-                    "completed": True,
-                    "waiting_sampling_done": False,
-                },
-            })))
-            server._mission_status_cb(string_cls("SAMPLING_DONE:2"))
-            server._trigger_status_cb(string_cls("sampling_started"))
-            active_resp = client.get("/api/lab/status")
-            server._voltage_cb(string_cls(json.dumps({
-                "voltage": 1.2,
-                "absorbance": 0.3,
-                "value": 0.8,
-                "waypoint_seq": 2,
-                "lab_mode": True,
-                "simulated": True,
-                "valid": True,
-            })))
-            server._trigger_status_cb(string_cls("sampling_stopped"))
-            done_resp = client.get("/api/lab/status")
-
-        active_status = active_resp.get_json()["data"]["status"]
-        done_status = done_resp.get_json()["data"]["status"]
-        self.assertTrue(active_status["sampling"]["active"])
-        self.assertEqual(active_status["sampling"]["duration_s"], 4.5)
-        self.assertTrue(done_status["mission"]["completed"])
-        self.assertFalse(done_status["sampling"]["active"])
-        self.assertEqual(done_status["sampling"]["progress_percent"], 100.0)
-        self.assertEqual(done_status["signal"]["value"], 1.2)
-        self.assertEqual(done_status["signal"]["raw"]["waypoint_seq"], 2)
-
-    def test_web_lab_sample_event_callback_exposes_bounded_status_and_one_map_point(self):
-        module, _, string_cls = _load_script(
-            "web_config_server_lab_sample_event_test",
-            "scripts/web_config_server.py",
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_file = str(Path(tmpdir) / "sampling_config.json")
-
-            class TempConfigManager(module.ConfigManager):
-                def __init__(self, _config_file=config_file):
-                    super().__init__(_config_file)
-
-            module.ConfigManager = TempConfigManager
-            server = module.WebConfigServer(standalone=True)
-            server.data_manager = module.MissionDataManager(str(Path(tmpdir) / "missions"))
-            server.data_manager.start_mission("t15-sample-event")
-            mission_id = server.data_manager.current_mission_data["mission_id"]
-            client = server.app.test_client()
-
-            event = _sample_event_payload()
-            server._lab_sample_event_cb(string_cls(json.dumps(event)))
-            server.automation_running = True
-            server._voltage_cb(string_cls(json.dumps({
-                "sample_event_id": event["event_id"],
-                "sample_event_mode": event["mode"],
-                "droplet_count": 12,
-                "valid_count": 12,
-                "voltage": 2.55,
-                "absorbance": 0.125,
-                "value": 1.8,
-                "simulated": True,
-                "valid": True,
-            })))
-            live_resp = client.get("/api/map/live")
-            status_resp = client.get("/api/lab/status")
-            mission_resp = client.get("/api/data/mission/%s" % mission_id)
-
-        mission = mission_resp.get_json()["data"]
-        live = live_resp.get_json()["data"]
-        status = status_resp.get_json()["data"]["status"]
-        latest_event = status["sampling"]["latest_event"]
-
-        self.assertEqual(len(mission["sampling_events"]), 1)
-        self.assertEqual(len(mission["sampling_events"][0]["droplets"]), 12)
-        self.assertEqual(len(mission["data_points"]), 1)
-        self.assertEqual(len(live["data_points"]), 1)
-        self.assertEqual(live["data_points"][0]["sample_event_id"], "sample-t15")
-        self.assertNotIn("droplets", live["data_points"][0])
-        self.assertEqual(latest_event["event_id"], "sample-t15")
-        self.assertEqual(latest_event["droplet_count"], 12)
-        self.assertEqual(latest_event["valid_count"], 12)
-        self.assertEqual(latest_event["mean"], 1.8)
-        self.assertEqual(latest_event["progress_percent"], 100.0)
-        self.assertNotIn("droplets", latest_event)
-        self.assertEqual(status["signal"]["raw"]["sample_event_id"], "sample-t15")
-        self.assertNotIn("droplets", status["signal"]["raw"])
-
     def test_web_voltage_history_is_bounded_and_omits_large_raw_payload(self):
         module, _, string_cls = _load_script(
             "web_config_server_voltage_history_bound_test",
@@ -2831,187 +2266,6 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
         self.assertEqual(points[-1]["timestamp"], "t-504")
         self.assertNotIn("droplets", points[-1]["raw"])
         self.assertEqual(points[-1]["raw"]["droplets_omitted"], 64)
-
-    def test_web_lab_start_publishes_atomic_reset_and_mission_start_command(self):
-        module, publishers, _ = _load_script(
-            "web_config_server_lab_start_command_test",
-            "scripts/web_config_server.py",
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_file = str(Path(tmpdir) / "sampling_config.json")
-
-            class TempConfigManager(module.ConfigManager):
-                def __init__(self, _config_file=config_file):
-                    super().__init__(_config_file)
-
-            module.ConfigManager = TempConfigManager
-            server = module.WebConfigServer(standalone=False)
-            client = server.app.test_client()
-            save_resp = client.post("/api/lab/config", json={
-                "enabled": True,
-                "position_source": "lab_sim",
-                "sim": {"start": _coord_pair(30.1, 120.2), "heading_deg": 30.0},
-                "mission": {"waypoints": [_coord_pair(30.1, 120.2)]},
-            })
-            mission_resp = client.post("/api/lab/mission", json={
-                "waypoints": [_coord_pair(30.1, 120.2)],
-            })
-            start_resp = client.post("/api/lab/start")
-
-        commands = [
-            json.loads(msg.data)
-            for msg in publishers["/usv/lab_sim/command"].messages
-        ]
-        self.assertTrue(save_resp.get_json()["success"])
-        self.assertTrue(mission_resp.get_json()["success"])
-        self.assertTrue(start_resp.get_json()["success"])
-        self.assertEqual(commands[-2]["cmd"], "mission")
-        self.assertFalse(commands[-2].get("start", True))
-        self.assertEqual(commands[-1]["cmd"], "start")
-        self.assertTrue(commands[-1]["reset_to_start"])
-        self.assertEqual(commands[-1]["waypoints"][0]["lat"], 30.1)
-
-    def test_web_lab_start_command_uses_wgs84_runtime_coordinates_for_gcj02_clicks(self):
-        module, publishers, _ = _load_script(
-            "web_config_server_lab_start_wgs84_command_test",
-            "scripts/web_config_server.py",
-        )
-        start_click = {"lat": 25.314167, "lng": 110.412778}
-        waypoint_click = {"lat": 25.315, "lng": 110.413}
-        expected_start = module.CoordinatePair.from_gcj02(
-            module.parse_coordinate(start_click["lat"], start_click["lng"])
-        )
-        expected_waypoint = module.CoordinatePair.from_gcj02(
-            module.parse_coordinate(waypoint_click["lat"], waypoint_click["lng"])
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_file = str(Path(tmpdir) / "sampling_config.json")
-
-            class TempConfigManager(module.ConfigManager):
-                def __init__(self, _config_file=config_file):
-                    super().__init__(_config_file)
-
-            module.ConfigManager = TempConfigManager
-            server = module.WebConfigServer(standalone=False)
-            client = server.app.test_client()
-
-            save_resp = client.post("/api/lab/config", json={
-                "enabled": True,
-                "position_source": "lab_sim",
-                "sim": {
-                    "start": {"input_crs": "GCJ02", "gcj02": start_click},
-                    "heading_deg": 30.0,
-                },
-                "mission": {
-                    "waypoints": [
-                        {"input_crs": "GCJ02", "gcj02": waypoint_click},
-                    ]
-                },
-            })
-            start_resp = client.post("/api/lab/start")
-
-        saved = save_resp.get_json()["data"]
-        commands = [
-            json.loads(msg.data)
-            for msg in publishers["/usv/lab_sim/command"].messages
-        ]
-        start_command = commands[-1]
-
-        self.assertEqual(save_resp.status_code, 200)
-        self.assertTrue(start_resp.get_json()["success"])
-        self.assertAlmostEqual(saved["sim"]["start_lat"], start_click["lat"], places=9)
-        self.assertAlmostEqual(saved["sim"]["start_lng"], start_click["lng"], places=9)
-        self.assertAlmostEqual(start_command["config"]["sim"]["start_lat"], expected_start.wgs84.lat, places=8)
-        self.assertAlmostEqual(start_command["config"]["sim"]["start_lng"], expected_start.wgs84.lng, places=8)
-        self.assertAlmostEqual(start_command["waypoints"][0]["lat"], expected_waypoint.wgs84.lat, places=8)
-        self.assertAlmostEqual(start_command["waypoints"][0]["lng"], expected_waypoint.wgs84.lng, places=8)
-        self.assertNotAlmostEqual(start_command["config"]["sim"]["start_lat"], start_click["lat"], places=6)
-        self.assertNotAlmostEqual(start_command["waypoints"][0]["lat"], waypoint_click["lat"], places=6)
-
-    def test_web_lab_import_qgc_reads_nested_wgs84_route_waypoints(self):
-        module, _, _ = _load_script(
-            "web_config_server_lab_import_qgc_test",
-            "scripts/web_config_server.py",
-        )
-        first_wgs = {"lat": 30.0, "lng": 120.0}
-        second_wgs = {"lat": 30.001, "lng": 120.002}
-        expected_first_gcj = module.wgs84_to_gcj02(first_wgs["lat"], first_wgs["lng"])
-        stale_first_gcj = {"lat": expected_first_gcj["lat"] + 0.01, "lng": expected_first_gcj["lng"] + 0.01}
-        second_gcj = module.wgs84_to_gcj02(second_wgs["lat"], second_wgs["lng"])
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_file = str(Path(tmpdir) / "sampling_config.json")
-
-            class TempConfigManager(module.ConfigManager):
-                def __init__(self, _config_file=config_file):
-                    super().__init__(_config_file)
-
-            module.ConfigManager = TempConfigManager
-            server = module.WebConfigServer(standalone=True)
-            server.route_waypoints = [
-                {"seq": 0, "wgs84": first_wgs, "gcj02": stale_first_gcj},
-                {"seq": 1, "wgs84": second_wgs, "gcj02": second_gcj},
-            ]
-            client = server.app.test_client()
-
-            response = client.post("/api/lab/mission/import-qgc")
-            config_resp = client.get("/api/lab/config")
-
-        self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.get_json()["success"])
-        imported = response.get_json()["data"]["waypoints"]
-        saved = config_resp.get_json()["data"]["mission"]["waypoints"]
-        self.assertEqual(len(imported), 2)
-        self.assertEqual(len(saved), 2)
-        self.assertAlmostEqual(imported[0]["wgs84"]["lat"], first_wgs["lat"])
-        self.assertAlmostEqual(imported[0]["wgs84"]["lng"], first_wgs["lng"])
-        self.assertAlmostEqual(imported[0]["gcj02"]["lat"], expected_first_gcj["lat"])
-        self.assertAlmostEqual(imported[0]["gcj02"]["lng"], expected_first_gcj["lng"])
-        self.assertNotAlmostEqual(imported[0]["gcj02"]["lat"], first_wgs["lat"], places=5)
-        self.assertNotAlmostEqual(imported[0]["gcj02"]["lng"], first_wgs["lng"], places=5)
-        self.assertEqual(saved, imported)
-
-    def test_mission_data_marks_lab_samples_and_geojson_excludes_by_default(self):
-        module, _, _ = _load_script(
-            "web_config_server_lab_data_test",
-            "scripts/web_config_server.py",
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            manager = module.MissionDataManager(str(Path(tmpdir) / "missions"))
-            manager.start_mission("lab")
-            mission_id = manager.current_mission_data["mission_id"]
-            lab_position = module.make_position_snapshot(
-                30.0,
-                120.0,
-                source="lab_sim",
-                lab_mode=True,
-            )
-            manager.add_data_point(1.0, 0.2, position=lab_position)
-            manager.stop_mission()
-
-            config_file = str(Path(tmpdir) / "sampling_config.json")
-
-            class TempConfigManager(module.ConfigManager):
-                def __init__(self, _config_file=config_file):
-                    super().__init__(_config_file)
-
-            module.ConfigManager = TempConfigManager
-            server = module.WebConfigServer(standalone=True)
-            server.data_manager = manager
-            client = server.app.test_client()
-
-            raw_resp = client.get(f"/api/data/mission/{mission_id}")
-            geojson_resp = client.get(f"/api/data/mission/{mission_id}/geojson?metric=absorbance")
-            include_resp = client.get(f"/api/data/mission/{mission_id}/geojson?metric=absorbance&include_lab=true")
-
-        point = raw_resp.get_json()["data"]["data_points"][0]
-        self.assertTrue(point["lab_mode"])
-        self.assertEqual(point["position_source"], "lab_sim")
-        self.assertEqual(len(geojson_resp.get_json()["data"]["features"]), 0)
-        self.assertEqual(len(include_resp.get_json()["data"]["features"]), 1)
 
     def test_web_spectrometer_baseline_route_uses_current_valid_voltage(self):
         module, publishers, _ = _load_script(
@@ -3401,30 +2655,6 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
         self.assertEqual(sent[0], "PUMP:SET:55")
         self.assertIn("XEF", sent[1])
 
-    def test_pump_node_lab_steps_disable_pid_wait_but_keep_real_serial_failures(self):
-        module, _, string_cls = _load_script(
-            "pump_control_node_lab_steps_test",
-            "scripts/pump_control_node.py",
-        )
-        node = module.PumpControlNode()
-        payload = {
-            "steps": [{
-                "name": "lab",
-                "X": {"enable": "E", "direction": "F", "speed": "5", "angle": "90"},
-                "interval": 0,
-            }],
-            "loop_count": 1,
-            "pid_mode": True,
-            "lab_mode": True,
-            "lab_options": {"bypass_pid_wait": True},
-        }
-
-        node._steps_callback(string_cls(json.dumps(payload)))
-
-        self.assertTrue(node.lab_mode_enabled)
-        self.assertFalse(node.pid_mode)
-        self.assertFalse(node.automation_engine._pid_mode_enabled)
-
     def test_pump_node_manual_step_ignores_legacy_injection_pump_config(self):
         module, _, string_cls = _load_script(
             "pump_control_node_manual_step_legacy_injection_pump_test",
@@ -3769,25 +2999,6 @@ class HardwareRuntimeSyncTests(unittest.TestCase):
         map_text = map_page.read_text(encoding="utf-8")
         self.assertIn("/api/map/config", map_text)
         self.assertIn("/api/map/cache/prewarm", map_text)
-
-    def test_frontend_declares_lab_page_and_navigation_entry(self):
-        app_text = (REPO_ROOT / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
-        sidebar_text = (REPO_ROOT / "frontend" / "src" / "components" / "layout" / "Sidebar.tsx").read_text(encoding="utf-8")
-        mobile_nav_text = (REPO_ROOT / "frontend" / "src" / "components" / "layout" / "MobileNav.tsx").read_text(encoding="utf-8")
-        lab_page = REPO_ROOT / "frontend" / "src" / "pages" / "Lab.tsx"
-
-        self.assertIn('path="/lab"', app_text)
-        self.assertIn('href: "/lab"', sidebar_text)
-        self.assertIn('href: "/lab"', mobile_nav_text)
-        self.assertTrue(lab_page.exists())
-        lab_text = lab_page.read_text(encoding="utf-8")
-        hook_text = (REPO_ROOT / "frontend" / "src" / "hooks" / "use-lab-map.ts").read_text(encoding="utf-8")
-        self.assertIn("/api/lab/config", lab_text)
-        self.assertIn("/api/lab/start", lab_text)
-        self.assertIn("/api/lab/mission", lab_text)
-        self.assertIn("persistMission", lab_text)
-        self.assertIn("canAcceptRemoteConfig", lab_text)
-        self.assertIn("!drawModeRef.current && !pendingRef.current", hook_text)
 
     def test_web_apply_publishes_i2c_ads_and_start_commands(self):
         module, publishers, _ = _load_script(

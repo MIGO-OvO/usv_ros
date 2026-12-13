@@ -108,15 +108,11 @@ for _path in (REPO_ROOT, SCRIPT_DIR, MAP_RESOURCES_DIR):
 from preset_manager import PresetManager
 import map_tile_cache as mtc
 from mission_plan_service import MAX_SAMPLE_TIMEOUT_S, MAV_CMD_NAV_WAYPOINT, build_mission_plan, upload_mission_plan
-from scripts.lib.lab_sim.coordinates import (
-    Coordinate,
+from scripts.lib.coordinates import (
     CoordinateError,
-    CoordinatePair,
     parse_coordinate,
-    wgs84_to_gcj02 as lab_wgs84_to_gcj02,
+    wgs84_to_gcj02 as _wgs84_to_gcj02,
 )
-from scripts.lib.lab_sim.models import CoordinatePairRef, ModelParseError, SamplingEvent
-from scripts.lib.lab_sim.route_planner import RoutePlannerError, plan_coverage_route
 from scripts.lib.sample_recording import MIN_RAW_RECORD_HZ, SampleRecordingStorage, coerce_received_at_ms, normalize_raw_frame
 from scripts.lib.sample_recording.models import safe_id
 from scripts.lib.sample_recording.naming import (
@@ -153,7 +149,6 @@ MAX_REALTIME_SAMPLE_AGE_MS = 1000
 REALTIME_INPUT_DROP_THRESHOLD_V = 0.020
 DEFAULT_SURFACE_SIZE = 50
 MAX_SURFACE_SIZE = 80
-MAX_AUTO_SCAN_WAYPOINTS = 1000
 POSITION_STALE_AFTER_S = 5.0
 ANGLE_AXES = ("X", "Y", "Z", "A")
 ANGLE_STALE_AFTER_MS = 1000
@@ -210,11 +205,11 @@ def wgs84_to_gcj02(lat, lng):
         wgs84 = parse_coordinate(lat, lng)
     except CoordinateError:
         return None
-    gcj02 = lab_wgs84_to_gcj02(wgs84)
+    gcj02 = _wgs84_to_gcj02(wgs84)
     return {"lat": gcj02.lat, "lng": gcj02.lng}
 
 
-def make_position_snapshot(lat, lng, alt=None, timestamp=None, source="real", lab_mode=False):
+def make_position_snapshot(lat, lng, alt=None, timestamp=None, source="real"):
     lat = _to_float_or_none(lat)
     lng = _to_float_or_none(lng)
     if lat is None or lng is None:
@@ -226,393 +221,8 @@ def make_position_snapshot(lat, lng, alt=None, timestamp=None, source="real", la
         "wgs84": {"lat": lat, "lng": lng, "alt": alt_value},
         "gcj02": {"lat": gcj["lat"], "lng": gcj["lng"], "alt": alt_value},
         "position_source": str(source or "real"),
-        "lab_mode": bool(lab_mode),
     }
     return position
-
-
-def make_lab_position_snapshot(lat, lng, alt=None, timestamp=None):
-    alt_value = _to_float_or_none(alt)
-    try:
-        pair = CoordinatePair.from_wgs84(parse_coordinate(lat, lng, alt_value))
-    except CoordinateError:
-        return None
-    coord = pair.as_dict()
-    return {
-        "timestamp": timestamp or datetime.now().isoformat(),
-        "wgs84": coord["wgs84"],
-        "gcj02": coord["gcj02"],
-        "position_source": "lab_sim",
-        "lab_mode": True,
-    }
-
-
-def normalize_lab_config(config, allow_legacy_bare=True):
-    raw = config if isinstance(config, dict) else {}
-    sim_raw = raw.get("sim", {}) if isinstance(raw.get("sim", {}), dict) else {}
-
-    def to_bool(name, default=False):
-        value = raw.get(name, default)
-        if isinstance(value, str):
-            return value.strip().lower() in ("1", "true", "yes", "on")
-        return bool(value)
-
-    def sim_float(name, default, min_value=None, max_value=None):
-        value = _to_float_or_none(sim_raw.get(name, default))
-        if value is None:
-            value = default
-        if min_value is not None:
-            value = max(min_value, value)
-        if max_value is not None:
-            value = min(max_value, value)
-        return value
-
-    position_source = str(raw.get("position_source", "lab_sim") or "lab_sim").strip().lower()
-    if position_source not in ("lab_sim", "real", "none"):
-        position_source = "lab_sim"
-    profile = str(raw.get("profile", "semi_hardware") or "semi_hardware").strip().lower()
-    if profile not in ("semi_hardware", "software_only"):
-        profile = "semi_hardware"
-    data_source = str(raw.get("data_source", "simulated") or "simulated").strip().lower()
-    if data_source not in ("simulated", "real"):
-        data_source = "simulated"
-
-    start = _coordinate_or_none(
-        sim_raw.get("start"),
-        "$.sim.start",
-        allow_legacy_bare=allow_legacy_bare,
-    )
-    if start is None and ("start_lat" in sim_raw or "start_lng" in sim_raw):
-        start = _coordinate_or_none(
-            {"lat": sim_raw.get("start_lat"), "lng": sim_raw.get("start_lng")},
-            "$.sim.start",
-            allow_legacy_bare=True,
-        )
-    if start is None:
-        start = _coordinate_or_none(
-            {"lat": 25.314167, "lng": 110.412778},
-            "$.sim.start",
-            allow_legacy_bare=True,
-        )
-
-    return {
-        "coordinate_schema_version": 2,
-        "enabled": to_bool("enabled", False),
-        "profile": profile,
-        "position_source": position_source,
-        "data_source": data_source,
-        "bypass_pid_wait": to_bool("bypass_pid_wait", True),
-        "real_propulsion_enabled": to_bool("real_propulsion_enabled", False),
-        "include_lab_data_by_default": to_bool("include_lab_data_by_default", False),
-        "sim": {
-            "start": _coordinate_payload(start),
-            "start_lat": start.gcj02.lat,
-            "start_lng": start.gcj02.lng,
-            "heading_deg": sim_float("heading_deg", 0.0, 0.0, 360.0),
-            "max_speed_mps": sim_float("max_speed_mps", 1.0, 0.0, 20.0),
-            "wheel_base_m": sim_float("wheel_base_m", 0.6, 0.05, 10.0),
-            "arrival_radius_m": sim_float("arrival_radius_m", 3.0, 0.5, 100.0),
-            "sample_dwell_s": sim_float("sample_dwell_s", 3.0, 0.0, 600.0),
-        },
-        "mission": normalize_lab_mission(raw.get("mission"), allow_legacy_bare=allow_legacy_bare),
-        "pollution": normalize_lab_pollution(raw.get("pollution"), allow_legacy_bare=allow_legacy_bare),
-        "water_area": normalize_lab_water_area(raw.get("water_area"), allow_legacy_bare=allow_legacy_bare),
-    }
-
-
-def _coordinate_payload(pair):
-    payload = pair.as_dict()
-    payload["lat"] = pair.gcj02.lat
-    payload["lng"] = pair.gcj02.lng
-    payload["deprecated_aliases"] = {"lat": "gcj02.lat", "lng": "gcj02.lng"}
-    return payload
-
-
-def _coordinate_runtime_payload(pair):
-    payload = pair.as_dict()
-    payload["lat"] = pair.wgs84.lat
-    payload["lng"] = pair.wgs84.lng
-    payload["runtime_crs"] = "wgs84"
-    payload["deprecated_aliases"] = {"lat": "wgs84.lat", "lng": "wgs84.lng"}
-    return payload
-
-
-def _coordinate_or_none(raw, path, allow_legacy_bare=True):
-    if not isinstance(raw, dict):
-        return None
-    input_crs = str(raw.get("input_crs", "") or "").strip().lower()
-    if input_crs:
-        if input_crs not in ("gcj02", "wgs84"):
-            raise ModelParseError("unsupported_crs", path + ".input_crs", input_crs)
-        if input_crs == "wgs84":
-            if "gcj02" in raw or "lat" in raw or "lng" in raw:
-                raise ModelParseError(
-                    "ambiguous_coordinate",
-                    path,
-                    "WGS84 input must contain only the labeled wgs84 coordinate",
-                )
-            wgs84_raw = raw.get("wgs84")
-            if not isinstance(wgs84_raw, dict):
-                raise ModelParseError("expected_object", path + ".wgs84", type(wgs84_raw).__name__)
-            return CoordinatePair.from_wgs84(parse_coordinate(
-                wgs84_raw.get("lat"),
-                wgs84_raw.get("lng"),
-                wgs84_raw.get("alt"),
-            ))
-
-        if "wgs84" in raw or "lat" in raw or "lng" in raw:
-            raise ModelParseError(
-                "ambiguous_coordinate",
-                path,
-                "GCJ02 input must contain only the labeled gcj02 coordinate",
-            )
-        gcj02_raw = raw.get("gcj02")
-        if not isinstance(gcj02_raw, dict):
-            raise ModelParseError("expected_object", path + ".gcj02", type(gcj02_raw).__name__)
-        return CoordinatePair.from_gcj02(parse_coordinate(
-            gcj02_raw.get("lat"),
-            gcj02_raw.get("lng"),
-            gcj02_raw.get("alt"),
-        ))
-    has_wgs84 = "wgs84" in raw
-    has_gcj02 = "gcj02" in raw
-    if has_wgs84 or has_gcj02:
-        if not has_wgs84 or not has_gcj02:
-            raise ModelParseError("missing_crs", path, "both wgs84 and gcj02 are required")
-        if raw.get("coordinate_schema_version", 2) != 2:
-            raise ModelParseError("unsupported_schema", path + ".coordinate_schema_version", str(raw.get("coordinate_schema_version")))
-        ref = CoordinatePairRef.from_dict({"wgs84": raw.get("wgs84"), "gcj02": raw.get("gcj02")}, path)
-        return CoordinatePair(
-            2,
-            Coordinate(ref.wgs84.lat, ref.wgs84.lng, ref.wgs84.alt),
-            Coordinate(ref.gcj02.lat, ref.gcj02.lng, ref.gcj02.alt),
-        )
-    if "lat" not in raw and "lng" not in raw:
-        return None
-    if not allow_legacy_bare:
-        raise ModelParseError("ambiguous_coordinate", path, "bare lat/lng has no CRS")
-    return CoordinatePair.from_gcj02(parse_coordinate(raw.get("lat"), raw.get("lng"), raw.get("alt")))
-
-
-def _runtime_coordinate_or_none(raw, path):
-    pair = _coordinate_or_none(raw, path, allow_legacy_bare=False)
-    if pair is None:
-        return None
-    return _coordinate_runtime_payload(pair)
-
-
-def _lab_runtime_mission(mission):
-    raw = mission if isinstance(mission, dict) else {}
-    runtime_waypoints = []
-    for index, waypoint in enumerate(raw.get("waypoints", []) or []):
-        runtime = _runtime_coordinate_or_none(waypoint, "$.mission.waypoints[%d]" % index)
-        if runtime is None:
-            continue
-        if isinstance(waypoint, dict) and waypoint.get("seq") is not None:
-            runtime["seq"] = waypoint.get("seq")
-        else:
-            runtime["seq"] = len(runtime_waypoints)
-        runtime_waypoints.append(runtime)
-    center = _runtime_coordinate_or_none(raw.get("center"), "$.mission.center") if raw.get("center") else None
-    return {"waypoints": runtime_waypoints, "center": center}
-
-
-def _lab_runtime_config(lab_config):
-    runtime = copy.deepcopy(lab_config if isinstance(lab_config, dict) else {})
-    sim = dict(runtime.get("sim", {}) if isinstance(runtime.get("sim", {}), dict) else {})
-    start = _runtime_coordinate_or_none(sim.get("start"), "$.sim.start")
-    if start is not None:
-        sim["start"] = start
-        sim["start_lat"] = start["lat"]
-        sim["start_lng"] = start["lng"]
-        sim["runtime_crs"] = "wgs84"
-    runtime["sim"] = sim
-    runtime["mission"] = _lab_runtime_mission(runtime.get("mission", {}))
-    runtime["runtime_crs"] = "wgs84"
-    return runtime
-
-
-def normalize_lab_mission(config, allow_legacy_bare=True):
-    """规范实验虚拟航线: waypoints 列表 + 自动计算的 center(航线包络中心)。"""
-    raw = config if isinstance(config, dict) else {}
-    waypoints = []
-    for i, wp in enumerate(raw.get("waypoints", []) or []):
-        coord = _coordinate_or_none(wp, "$.mission.waypoints[%d]" % i, allow_legacy_bare=allow_legacy_bare)
-        if coord is None:
-            continue
-        payload = _coordinate_payload(coord)
-        payload["seq"] = i
-        waypoints.append(payload)
-    center = _coordinate_or_none(raw.get("center"), "$.mission.center", allow_legacy_bare=allow_legacy_bare)
-    if center is None and waypoints:
-        center = CoordinatePair.from_gcj02(parse_coordinate(
-            sum(w["gcj02"]["lat"] for w in waypoints) / len(waypoints),
-            sum(w["gcj02"]["lng"] for w in waypoints) / len(waypoints),
-        ))
-    return {"waypoints": waypoints, "center": _coordinate_payload(center) if center else None}
-
-
-def normalize_lab_pollution(config, allow_legacy_bare=True):
-    """规范模拟污染源: 模式 center(航线中心)/manual(手动放置) + 强度/半径。"""
-    raw = config if isinstance(config, dict) else {}
-    mode = str(raw.get("mode", "center") or "center").strip().lower()
-    if mode not in ("center", "manual"):
-        mode = "center"
-
-    def fnum(name, default, lo, hi):
-        v = _to_float_or_none(raw.get(name, default))
-        if v is None:
-            v = default
-        return max(lo, min(hi, v))
-
-    value_min = fnum("value_min", 0.0, 0.0, float("inf"))
-    value_max = _to_float_or_none(raw.get("value_max", 1.0))
-    if value_max is None:
-        value_max = 1.0
-    if value_max <= value_min:
-        value_max = value_min + 0.000001
-
-    source = _coordinate_or_none(raw.get("source"), "$.pollution.source", allow_legacy_bare=allow_legacy_bare)
-
-    return {
-        "mode": mode,
-        "source": _coordinate_payload(source) if source else None,
-        "strength": fnum("strength", 0.8, 0.0, 1.0),
-        "radius_m": fnum("radius_m", 150.0, 1.0, 100000.0),
-        "reference_voltage": fnum("reference_voltage", 3.0, 0.1, 10.0),
-        "value_min": value_min,
-        "value_max": value_max,
-    }
-
-
-def normalize_lab_water_area(config, allow_legacy_bare=True):
-    raw = config if isinstance(config, dict) else {}
-    polygon = []
-    for index, point in enumerate(raw.get("polygon", []) or []):
-        coord = _coordinate_or_none(point, "$.water_area.polygon[%d]" % index, allow_legacy_bare=allow_legacy_bare)
-        if coord is not None:
-            polygon.append(_coordinate_payload(coord))
-    enabled = raw.get("enabled", False)
-    if isinstance(enabled, str):
-        enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
-    return {"enabled": bool(enabled), "polygon": polygon}
-
-
-def _auto_scan_coordinate(raw, path, request_input_crs=None):
-    if not isinstance(raw, dict):
-        raise ModelParseError("expected_object", path, type(raw).__name__)
-    input_crs = str(raw.get("input_crs", request_input_crs or "") or "").strip().lower()
-    if input_crs == "gcj02" and "wgs84" not in raw and "gcj02" not in raw:
-        return CoordinatePair.from_gcj02(parse_coordinate(raw.get("lat"), raw.get("lng"), raw.get("alt")))
-    if input_crs and input_crs != "gcj02":
-        raise ModelParseError("unsupported_crs", path + ".input_crs", input_crs)
-    coord = _coordinate_or_none(raw, path, allow_legacy_bare=False)
-    if coord is None:
-        raise ModelParseError("missing_coordinate", path, "coordinate point is required")
-    return coord
-
-
-def _auto_scan_polygon(data):
-    raw_polygon = data.get("polygon")
-    if not isinstance(raw_polygon, list):
-        raise ModelParseError("expected_array", "$.polygon", type(raw_polygon).__name__)
-    request_input_crs = data.get("input_crs")
-    polygon = [
-        _auto_scan_coordinate(point, "$.polygon[%d]" % index, request_input_crs)
-        for index, point in enumerate(raw_polygon)
-    ]
-    if len(polygon) < 3:
-        raise ModelParseError("invalid_polygon", "$.polygon", "at least three vertices are required")
-    return polygon
-
-
-def _auto_scan_number(data, name, default):
-    value = data.get(name, default)
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ModelParseError("invalid_parameters", "$.'%s'" % name, "must be numeric") from exc
-    if not math.isfinite(parsed):
-        raise ModelParseError("invalid_parameters", "$.'%s'" % name, "must be finite")
-    return parsed
-
-
-def _auto_scan_max_waypoints(data):
-    value = data.get("max_waypoints", 500)
-    if isinstance(value, bool):
-        raise ModelParseError("invalid_parameters", "$.max_waypoints", "must be an integer")
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ModelParseError("invalid_parameters", "$.max_waypoints", "must be an integer") from exc
-    if parsed < 2 or parsed > MAX_AUTO_SCAN_WAYPOINTS:
-        raise ModelParseError(
-            "invalid_parameters",
-            "$.max_waypoints",
-            "must be between 2 and %d" % MAX_AUTO_SCAN_WAYPOINTS,
-        )
-    return parsed
-
-
-def _auto_scan_snapshot_hash(polygon):
-    snapshot = [
-        {"lat": round(point.wgs84.lat, 9), "lng": round(point.wgs84.lng, 9)}
-        for point in polygon
-    ]
-    payload = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def _auto_scan_route_waypoints(route):
-    waypoints = []
-    for index, point in enumerate(route):
-        payload = CoordinatePair.from_wgs84(parse_coordinate(point["lat"], point["lng"])).as_dict()
-        payload["seq"] = index
-        waypoints.append(payload)
-    return waypoints
-
-
-def build_auto_scan_route_response(data):
-    polygon = _auto_scan_polygon(data)
-    heading_deg = _auto_scan_number(data, "heading_deg", data.get("angle_deg", data.get("scan_angle_deg", 0.0)))
-    strip_spacing_m = _auto_scan_number(data, "strip_spacing_m", data.get("strip_spacing", 10.0))
-    inward_margin_m = _auto_scan_number(data, "inward_margin_m", data.get("margin_m", 0.0))
-    max_waypoints = _auto_scan_max_waypoints(data)
-    wgs_polygon = tuple({"lat": point.wgs84.lat, "lng": point.wgs84.lng} for point in polygon)
-    try:
-        route = plan_coverage_route(
-            wgs_polygon,
-            heading_deg=heading_deg,
-            strip_spacing_m=strip_spacing_m,
-            inward_margin_m=inward_margin_m,
-            max_waypoints=max_waypoints,
-        )
-    except RoutePlannerError as exc:
-        raise ModelParseError(exc.code, "$.route", exc.detail) from exc
-    route_waypoints = _auto_scan_route_waypoints(route)
-    return {
-        "route_waypoints": route_waypoints,
-        "water_snapshot_hash": _auto_scan_snapshot_hash(polygon),
-        "waypoint_count": len(route_waypoints),
-        "preview": _bool_or_default(data.get("preview", False), False),
-        "parameters": {
-            "heading_deg": heading_deg,
-            "strip_spacing_m": strip_spacing_m,
-            "inward_margin_m": inward_margin_m,
-            "max_waypoints": max_waypoints,
-        },
-    }
-
-
-def _coordinate_error_response(error):
-    code = getattr(error, "code", "invalid_coordinate")
-    path = getattr(error, "path", getattr(error, "field", "coordinate"))
-    detail = getattr(error, "detail", getattr(error, "reason", str(error)))
-    return {
-        "success": False,
-        "message": str(error),
-        "error": {"code": code, "path": path, "detail": detail},
-    }
 
 
 def normalize_sampling_config(config):
@@ -621,29 +231,6 @@ def normalize_sampling_config(config):
     if sample_timeout_s is None:
         sample_timeout_s = 0.0
     return {"sample_timeout_s": int(max(0, min(MAX_SAMPLE_TIMEOUT_S, sample_timeout_s)))}
-
-
-def _point_in_polygon(lat, lng, polygon):
-    inside = False
-    count = len(polygon)
-    previous = polygon[-1]
-    for current in polygon:
-        curr_lat = current["lat"]
-        curr_lng = current["lng"]
-        prev_lat = previous["lat"]
-        prev_lng = previous["lng"]
-        cross = (lng - curr_lng) * (prev_lat - curr_lat) - (lat - curr_lat) * (prev_lng - curr_lng)
-        if abs(cross) < 1e-12:
-            within_lat = min(curr_lat, prev_lat) - 1e-12 <= lat <= max(curr_lat, prev_lat) + 1e-12
-            within_lng = min(curr_lng, prev_lng) - 1e-12 <= lng <= max(curr_lng, prev_lng) + 1e-12
-            if within_lat and within_lng:
-                return True
-        if (curr_lat > lat) != (prev_lat > lat):
-            crossing_lng = (prev_lng - curr_lng) * (lat - curr_lat) / (prev_lat - curr_lat) + curr_lng
-            if lng <= crossing_lng:
-                inside = not inside
-        previous = current
-    return inside if count >= 3 else False
 
 
 def normalize_pollution_metric_config(config):
@@ -816,7 +403,7 @@ def build_sample_quality(
         return overrides.get(name, value)
 
     position_source = str(pos.get("position_source") or ("real" if pos else "none"))
-    gps_valid = bool(pos.get("wgs84")) and position_source == "real" and not bool(pos.get("lab_mode", False))
+    gps_valid = bool(pos.get("wgs84")) and position_source == "real"
     if "gps_valid" in pos:
         gps_valid = gps_valid and bool(pos.get("gps_valid"))
     gps_fix_type = pos.get("gps_fix_type")
@@ -887,31 +474,9 @@ def _first_text_value(*values):
     return None
 
 
-def _mission_has_only_lab_sim_sampling_points(mission_data):
-    data = mission_data if isinstance(mission_data, dict) else {}
-    points = [point for point in data.get("data_points", []) or [] if isinstance(point, dict)]
-    if not points:
-        return False
-    return all(
-        bool(point.get("lab_mode")) and point.get("method_name") == "lab_sim_sampling_event"
-        for point in points
-    )
-
-
-def _include_lab_from_request(mission_data, raw_value):
-    value = "" if raw_value is None else str(raw_value).strip().lower()
-    if value in ("1", "true", "yes", "on"):
-        return True
-    if value in ("0", "false", "no", "off"):
-        return False
-    return _mission_has_only_lab_sim_sampling_points(mission_data)
-
-
-def _point_summary_surface_reason(point, include_lab=False):
+def _point_summary_surface_reason(point):
     if not isinstance(point, dict):
         return "invalid_point"
-    if point.get("lab_mode") and not include_lab:
-        return "lab_excluded"
     if _point_coord_for_summary(point) is None:
         return "missing_gps"
 
@@ -953,7 +518,6 @@ def build_mission_summary(mission_data):
     data = mission_data if isinstance(mission_data, dict) else {}
     points = data.get("data_points", [])
     points = points if isinstance(points, list) else []
-    include_lab = _mission_has_only_lab_sim_sampling_points(data)
     excluded_reasons = {}
     concentration_values = []
     valid_surface_point_count = 0
@@ -980,7 +544,7 @@ def build_mission_summary(mission_data):
         if concentration is not None:
             concentration_values.append(concentration)
 
-        reason = _point_summary_surface_reason(point, include_lab=include_lab)
+        reason = _point_summary_surface_reason(point)
         if reason:
             count(reason)
         else:
@@ -1258,7 +822,6 @@ class MissionDataManager(object):
         spectrometer_raw=None,
         pollution_metric=None,
         position_source=None,
-        lab_mode=False,
         quality=None,
         system_health=None,
         mission_status=None,
@@ -1299,8 +862,6 @@ class MissionDataManager(object):
                 point.update(position_payload)
             if "position_source" not in point:
                 point["position_source"] = str(position_source or ("real" if position_payload else "none"))
-            if "lab_mode" not in point:
-                point["lab_mode"] = bool(lab_mode)
             if mission_status is not None:
                 point["mission_status"] = str(mission_status)
             if route_snapshot_id is not None:
@@ -1328,88 +889,9 @@ class MissionDataManager(object):
                 point["raw"] = spectrometer_raw
             self.current_mission_data["data_points"].append(point)
             # 摘要点仅供地图和前端趋势展示。原始分光帧由独立存储层高频落盘，
-            # 不能被每个实验模式摘要点的全量任务 JSON 写入阻塞。
+            # 不能被摘要点的全量任务 JSON 写入阻塞。
             if len(self.current_mission_data["data_points"]) % MISSION_DATA_POINT_CHECKPOINT_INTERVAL == 0:
                 self._save_current()
-
-    @staticmethod
-    def _mean_event_droplet_value(droplets, key):
-        values = []
-        for droplet in droplets:
-            if not isinstance(droplet, dict):
-                continue
-            value = _to_float_or_none(droplet.get(key))
-            if value is not None:
-                values.append(value)
-        if not values:
-            return 0.0
-        return sum(values) / len(values)
-
-    @classmethod
-    def _sampling_event_data_point(cls, event_payload):
-        event_id = str(event_payload.get("event_id", ""))
-        droplets = [
-            droplet for droplet in event_payload.get("droplets", [])
-            if isinstance(droplet, dict)
-        ]
-        valid_droplets = [droplet for droplet in droplets if bool(droplet.get("valid", False))]
-        aggregate_droplets = valid_droplets or droplets
-        position = event_payload.get("position", {})
-        position = position if isinstance(position, dict) else {}
-        route_ref = event_payload.get("route_ref", {})
-        route_ref = route_ref if isinstance(route_ref, dict) else {}
-        quality_flags = event_payload.get("quality_flags", [])
-        quality_flags = quality_flags if isinstance(quality_flags, list) else []
-        point = {
-            "timestamp": datetime.now().isoformat(),
-            "voltage": cls._mean_event_droplet_value(aggregate_droplets, "voltage"),
-            "absorbance": cls._mean_event_droplet_value(aggregate_droplets, "absorbance"),
-            "concentration": _to_float_or_none(event_payload.get("mean")),
-            "concentration_unit": "",
-            "concentration_display_name": str(event_payload.get("analyte_id", "")),
-            "pollutant_name": str(event_payload.get("analyte_id", "")),
-            "method_name": "lab_sim_sampling_event",
-            "metric_used": "sampling_event_mean",
-            "position_source": "lab_sim",
-            "lab_mode": True,
-            "sample_id": (event_payload.get('sample_record') or {}).get('sample_id', event_id),
-            "sample_event_id": event_id,
-            "sample_event_mode": str(event_payload.get("mode", "")),
-            "route_ref": dict(route_ref),
-            "droplet_count": len(droplets),
-            "valid_count": int(event_payload.get("valid_count", 0) or 0),
-            "quality_flags": list(quality_flags),
-            "quality": {
-                "spectrometer_valid": bool(event_payload.get("valid_count", 0)),
-                "gps_valid": bool(position.get("wgs84")),
-                "position_source": "lab_sim",
-                "quality_flags": list(quality_flags),
-            },
-        }
-        if isinstance(position.get("wgs84"), dict):
-            point["wgs84"] = dict(position["wgs84"])
-        if isinstance(position.get("gcj02"), dict):
-            point["gcj02"] = dict(position["gcj02"])
-        if route_ref.get("waypoint_index") is not None:
-            point["waypoint_seq"] = route_ref.get("waypoint_index")
-        return point
-
-    def add_sampling_event(self, sampling_event):
-        if not self.current_mission_file or not isinstance(self.current_mission_data, dict):
-            return None
-        if isinstance(sampling_event, SamplingEvent):
-            event = sampling_event
-        else:
-            event = SamplingEvent.from_dict(sampling_event)
-        event_payload = event.to_dict()
-        if isinstance(sampling_event, dict) and isinstance(sampling_event.get('sample_record'), dict):
-            event_payload['sample_record'] = copy.deepcopy(sampling_event['sample_record'])
-        self.current_mission_data.setdefault("sampling_events", []).append(event_payload)
-        self.current_mission_data.setdefault("data_points", []).append(
-            self._sampling_event_data_point(event_payload)
-        )
-        self._save_current()
-        return event_payload
 
     def save_current(self):
         self._save_current()
@@ -1715,43 +1197,6 @@ DEFAULT_CONFIG = {
         "reference_voltage": 0.0,
         "baseline_voltage": 0.0,
         "i2c_mapping": {"X": 0, "Y": 3, "Z": 4, "A": 7}
-    },
-    "lab_mode": {
-        "enabled": False,
-        "profile": "semi_hardware",
-        "position_source": "lab_sim",
-        "data_source": "simulated",
-        "bypass_pid_wait": True,
-        "real_propulsion_enabled": False,
-        "include_lab_data_by_default": False,
-        "sim": {
-            "start": {
-                "coordinate_schema_version": 2,
-                "wgs84": {"lat": 25.32259176452231, "lng": 110.39774012635971, "alt": None},
-                "gcj02": {"lat": 25.314167, "lng": 110.412778, "alt": None},
-                "lat": 25.314167,
-                "lng": 110.412778,
-                "deprecated_aliases": {"lat": "gcj02.lat", "lng": "gcj02.lng"},
-            },
-            "start_lat": 25.314167,
-            "start_lng": 110.412778,
-            "heading_deg": 0.0,
-            "max_speed_mps": 1.0,
-            "wheel_base_m": 0.6,
-            "arrival_radius_m": 3.0,
-            "sample_dwell_s": 3.0
-        },
-        "mission": {"waypoints": [], "center": None},
-        "pollution": {
-            "mode": "center",
-            "source": None,
-            "strength": 0.8,
-            "radius_m": 150.0,
-            "reference_voltage": 3.0,
-            "value_min": 0.0,
-            "value_max": 1.0
-        },
-        "water_area": {"enabled": False, "polygon": []}
     }
 }
 
@@ -1918,10 +1363,6 @@ class ConfigManager(object):
         return normalize_mapping_profile_config(data)
 
     @staticmethod
-    def _normalize_lab_mode(data):
-        return normalize_lab_config(data)
-
-    @staticmethod
     def _normalize_sampling(data):
         return normalize_sampling_config(data)
 
@@ -1960,10 +1401,10 @@ class ConfigManager(object):
                     loaded = json.load(f)
                     self._merge_config(loaded)
                 repaired = self._repair_legacy_default_waypoint_loops_locked()
-                if repaired or not self._same_persisted_lab_config(loaded, self.config):
+                if repaired or 'lab_mode' in (loaded or {}):
                     self.save()
                 return True
-        except (OSError, ValueError, ModelParseError, CoordinateError) as e:
+        except (OSError, ValueError) as e:
             rospy.logwarn("Failed to load config: %s", str(e))
         return False
 
@@ -1994,9 +1435,7 @@ class ConfigManager(object):
             self.config['mapping_profile'] = self._normalize_mapping_profile(
                 self.config.get('mapping_profile', {})
             )
-            self.config['lab_mode'] = self._normalize_lab_mode(
-                self.config.get('lab_mode', {})
-            )
+            self.config.pop('lab_mode', None)
             self.config['automation_policy'] = self._normalize_automation_policy(
                 self.config.get('automation_policy', {})
             )
@@ -2008,7 +1447,7 @@ class ConfigManager(object):
                 json.dump(self.config, f, ensure_ascii=False, indent=2)
             os.replace(temporary, self.config_file)
             return True
-        except (OSError, TypeError, ValueError, ModelParseError, CoordinateError) as e:
+        except (OSError, TypeError, ValueError) as e:
             rospy.logerr("Failed to save config: %s", str(e))
             return False
         finally:
@@ -2062,20 +1501,10 @@ class ConfigManager(object):
         self.config['mapping_profile'] = self._normalize_mapping_profile(
             self.config.get('mapping_profile', {})
         )
-        self.config['lab_mode'] = self._normalize_lab_mode(
-            self.config.get('lab_mode', {})
-        )
+        self.config.pop('lab_mode', None)
         self.config['automation_policy'] = self._normalize_automation_policy(
             self.config.get('automation_policy', {})
         )
-
-    @staticmethod
-    def _same_persisted_lab_config(left, right):
-        left_raw = left.get('lab_mode') if isinstance(left, dict) else {}
-        right_raw = right.get('lab_mode') if isinstance(right, dict) else {}
-        left_copy = copy.deepcopy(left_raw if isinstance(left_raw, dict) else {})
-        right_copy = copy.deepcopy(right_raw if isinstance(right_raw, dict) else {})
-        return left_copy == right_copy
 
     def _migrate_legacy_hardware_defaults(self):
         """Normalize persisted rates so raw spectrometer capture meets the minimum target."""
@@ -2156,9 +1585,7 @@ class ConfigManager(object):
         self.config['mapping_profile'] = self._normalize_mapping_profile(
             self.config.get('mapping_profile', {})
         )
-        self.config['lab_mode'] = self._normalize_lab_mode(
-            self.config.get('lab_mode', {})
-        )
+        self.config.pop('lab_mode', None)
         self.config['automation_policy'] = self._normalize_automation_policy(
             self.config.get('automation_policy', {})
         )
@@ -2191,9 +1618,7 @@ class ConfigManager(object):
         config['mapping_profile'] = self._normalize_mapping_profile(
             config.get('mapping_profile', {})
         )
-        config['lab_mode'] = self._normalize_lab_mode(
-            config.get('lab_mode', {})
-        )
+        config.pop('lab_mode', None)
         config['automation_policy'] = self._normalize_automation_policy(
             config.get('automation_policy', {})
         )
@@ -2269,7 +1694,6 @@ class WebConfigServer(object):
         self.current_absorbance = 0.0
         self.spectrometer_status = "idle"
         self.latest_spectrometer_payload = {}
-        self.latest_sampling_event = None
         self.mission_status = "IDLE"
         self.latest_trigger_status = {"status": "", "received_at": None}
         self.latest_survey_gate = None
@@ -2312,22 +1736,6 @@ class WebConfigServer(object):
         self.latest_system_health = {}
         self.system_health_history = []
         self.system_health_history_max = 300
-        self.lab_status = {
-            "enabled": False,
-            "running": False,
-            "position_source": "lab_sim",
-            "speed_mps": 0.0,
-            "heading_deg": 0.0,
-            "mission": {
-                "active": False,
-                "total": 0,
-                "target_seq": None,
-                "reached_count": 0,
-                "completed": False,
-                "waiting_sampling_done": False,
-            },
-            "virtual_propulsion": {"left": 0.0, "right": 0.0, "real_output_enabled": False},
-        }
         self.data_recording_source = None
         self.control_events = []
         self.control_events_max = 100
@@ -2390,8 +1798,6 @@ class WebConfigServer(object):
             self.sampling_result_sub = rospy.Subscriber('/usv/sampling_result', String, self._sampling_result_cb)
             self.control_events_sub = rospy.Subscriber('/usv/control_events', String, self._control_event_cb)
             self.manual_status_sub = rospy.Subscriber('/usv/manual_status', String, self._manual_status_cb)
-            self.lab_sim_status_sub = rospy.Subscriber('/usv/lab_sim/status', String, self._lab_sim_status_cb)
-            self.lab_sample_event_sub = rospy.Subscriber('/usv/lab_sim/sample_event', String, self._lab_sample_event_cb)
             self.system_health_sub = rospy.Subscriber('/usv/system_health', String, self._system_health_cb)
             self.gps_diagnostics_sub = rospy.Subscriber('/usv/gps_diagnostics', String, self._gps_diagnostics_cb, queue_size=1)
             try:
@@ -2410,7 +1816,6 @@ class WebConfigServer(object):
             self.owner_pub = rospy.Publisher('/usv/sampling_owner', String, queue_size=1)
             self.command_pub = rospy.Publisher('/usv/pump_command', String, queue_size=10)
             self.spectro_cmd_pub = rospy.Publisher('/usv/spectrometer_command', String, queue_size=10)
-            self.lab_sim_command_pub = rospy.Publisher('/usv/lab_sim/command', String, queue_size=5)
         else:
             self.status_sub = None
             self.angles_sub = None
@@ -2425,15 +1830,12 @@ class WebConfigServer(object):
             self.sampling_result_sub = None
             self.control_events_sub = None
             self.manual_status_sub = None
-            self.lab_sim_status_sub = None
-            self.lab_sample_event_sub = None
             self.system_health_sub = None
             self.gps_sub = None
             self.waypoints_sub = None
             self.steps_pub = None
             self.command_pub = None
             self.spectro_cmd_pub = None
-            self.lab_sim_command_pub = None
 
         # Flask & SocketIO
         self.app = None
@@ -2486,22 +1888,6 @@ class WebConfigServer(object):
         if callable(is_recording):
             return bool(is_recording())
         return bool(getattr(self.data_manager, "current_mission_file", None))
-
-    def _lab_mission_recording_active(self):
-        mission = self.lab_status.get("mission", {}) if isinstance(self.lab_status, dict) else {}
-        if not isinstance(mission, dict):
-            return False
-        try:
-            total = int(mission.get("total", 0) or 0)
-        except (TypeError, ValueError):
-            total = 0
-        if total <= 0 or bool(mission.get("completed", False)):
-            return False
-        return bool(
-            self.lab_status.get("running", False)
-            or mission.get("active", False)
-            or mission.get("waiting_sampling_done", False)
-        )
 
     def _start_data_recording_if_needed(self, source="unknown"):
         with self._ensure_gnss_track_lock():
@@ -2606,8 +1992,7 @@ class WebConfigServer(object):
         if window and position:
             frozen = position
             position = make_position_snapshot(frozen['lat'], frozen['lng'], frozen.get('alt'),
-                                              source='lab_sim' if window.get('simulated') else 'real',
-                                              lab_mode=bool(window.get('simulated')))
+                                              source='real')
             position.update({key: frozen[key] for key in
                              ('received_at', 'gps_timestamp', 'position_age_s', 'fix_status', 'frozen_at_start')
                              if key in frozen})
@@ -2624,7 +2009,6 @@ class WebConfigServer(object):
                     sample_id=window.get('sample_id', automation.get("sample_id")),
                     spectrometer_raw=sample.get("raw_summary", {}),
                     pollution_metric=self._current_metric_config(),
-                    lab_mode=bool(position.get("lab_mode", False)) if position else False,
                     system_health=self.latest_system_health,
                     mission_status=self.mission_status,
                     route_snapshot_id=self.route_snapshot_id,
@@ -3022,8 +2406,7 @@ class WebConfigServer(object):
             if self._sampling_results.get(self._trigger_attempt_id, {}).get('_recording_finished'):
                 return
             self.automation_running = True
-            source = "lab" if self._lab_mission_recording_active() else "trigger"
-            self._start_data_recording_if_needed(source=source)
+            self._start_data_recording_if_needed(source="trigger")
             self._start_sample_window_if_needed()
             self._finish_owned_recording(self._sampling_results.get(self._recording_attempt_id(), self.latest_automation_status))
         elif (
@@ -3044,7 +2427,7 @@ class WebConfigServer(object):
             self.automation_running = False
             keep_recording = (
                 'sampling_stopped' in status
-                and self.data_recording_source in ("survey", "lab")
+                and self.data_recording_source == "survey"
             )
             if not keep_recording:
                 self._survey_stop_pending_attempt = None
@@ -3351,143 +2734,6 @@ class WebConfigServer(object):
         except Exception as e:
             rospy.logerr("Error parsing manual status: %s", str(e))
 
-    def _current_lab_config(self):
-        return normalize_lab_config(self.config_manager.get().get("lab_mode", {}))
-
-    @staticmethod
-    def _sampling_event_status_summary(event_payload):
-        if not isinstance(event_payload, dict):
-            return None
-        droplets = event_payload.get("droplets", [])
-        droplets = droplets if isinstance(droplets, list) else []
-        valid_count = event_payload.get("valid_count")
-        try:
-            valid_count = int(valid_count)
-        except (TypeError, ValueError):
-            valid_count = sum(1 for droplet in droplets if isinstance(droplet, dict) and droplet.get("valid"))
-        position = event_payload.get("position", {})
-        position = position if isinstance(position, dict) else {}
-        route_ref = event_payload.get("route_ref", {})
-        route_ref = route_ref if isinstance(route_ref, dict) else {}
-        quality_flags = event_payload.get("quality_flags", [])
-        quality_flags = quality_flags if isinstance(quality_flags, list) else []
-        droplet_count = len(droplets)
-        return {
-            "event_id": str(event_payload.get("event_id", "")),
-            "mode": str(event_payload.get("mode", "")),
-            "analyte_id": str(event_payload.get("analyte_id", "")),
-            "route_ref": dict(route_ref),
-            "position": copy.deepcopy(position),
-            "droplet_count": droplet_count,
-            "valid_count": valid_count,
-            "mean": event_payload.get("mean"),
-            "median": event_payload.get("median"),
-            "standard_deviation": event_payload.get("standard_deviation"),
-            "quality_flags": list(quality_flags),
-            "timestamp": event_payload.get("timestamp"),
-            "progress_percent": 100.0 if droplet_count else 0.0,
-        }
-
-    def _lab_sample_event_cb(self, msg):
-        try:
-            data = json.loads(msg.data)
-        except Exception as exc:
-            rospy.logwarn("Invalid lab sample event JSON: %s", str(exc))
-            return
-        if not isinstance(data, dict):
-            return
-        try:
-            event_payload = SamplingEvent.from_dict(data).to_dict()
-            if isinstance(data.get('sample_record'), dict):
-                event_payload['sample_record'] = copy.deepcopy(data['sample_record'])
-        except (ModelParseError, CoordinateError, ValueError, TypeError) as exc:
-            rospy.logwarn("Invalid lab sample event payload: %s", str(exc))
-            return
-
-        if self._data_recording_active():
-            try:
-                stored_event = self.data_manager.add_sampling_event(event_payload)
-                if stored_event:
-                    event_payload = stored_event
-            except (ModelParseError, CoordinateError, ValueError, TypeError) as exc:
-                rospy.logwarn("Failed to persist lab sample event: %s", str(exc))
-                return
-
-        self.latest_sampling_event = event_payload
-        point = MissionDataManager._sampling_event_data_point(event_payload)
-        self.current_voltage = float(point.get("voltage", 0.0) or 0.0)
-        self.current_absorbance = float(point.get("absorbance", 0.0) or 0.0)
-        self.spectrometer_status = "sample_event"
-
-        summary = self._sampling_event_status_summary(event_payload) or {}
-        raw = dict(summary)
-        raw.update({
-            "sample_event_id": summary.get("event_id"),
-            "sample_event_mode": summary.get("mode"),
-            "voltage": self.current_voltage,
-            "absorbance": self.current_absorbance,
-            "value": summary.get("mean"),
-            "simulated": True,
-            "valid": bool(summary.get("valid_count")),
-        })
-        route_ref = summary.get("route_ref") if isinstance(summary.get("route_ref"), dict) else {}
-        if route_ref.get("waypoint_index") is not None:
-            raw["waypoint_seq"] = route_ref.get("waypoint_index")
-        self.latest_spectrometer_payload = raw
-
-        if self.socketio:
-            self.socketio.emit("sample_event", summary)
-            self.socketio.emit("lab_status", self._lab_status_snapshot())
-
-    def _lab_sampling_snapshot(self, lab_config):
-        raw_status = str(self.latest_trigger_status.get("status", "") or "")
-        status_lower = raw_status.lower()
-        started_at = self.latest_trigger_status.get("received_at")
-        sim_cfg = lab_config.get("sim", {}) if isinstance(lab_config.get("sim"), dict) else {}
-        duration_s = max(0.0, float(sim_cfg.get("sample_dwell_s", 0.0) or 0.0))
-        active = "sampling_started" in status_lower and self.automation_running
-        elapsed_s = 0.0
-        if active and started_at:
-            try:
-                elapsed_s = max(0.0, (datetime.now() - datetime.fromisoformat(started_at)).total_seconds())
-            except ValueError:
-                elapsed_s = 0.0
-        progress = 100.0 if "sampling_stopped" in status_lower else 0.0
-        if active and duration_s > 0:
-            progress = min(99.0, max(0.0, (elapsed_s / duration_s) * 100.0))
-        remaining_s = max(0.0, duration_s - elapsed_s) if active and duration_s > 0 else 0.0
-        snapshot = {
-            "active": bool(active),
-            "status": raw_status,
-            "mission_status": self.mission_status,
-            "started_at": started_at,
-            "duration_s": duration_s,
-            "elapsed_s": round(elapsed_s, 3),
-            "remaining_s": round(remaining_s, 3),
-            "progress_percent": round(progress, 1),
-        }
-        latest_event = self._sampling_event_status_summary(self.latest_sampling_event)
-        if latest_event:
-            snapshot["latest_event"] = latest_event
-            snapshot["droplet_count"] = latest_event["droplet_count"]
-            snapshot["valid_count"] = latest_event["valid_count"]
-            snapshot["aggregate_value"] = latest_event["mean"]
-        return snapshot
-
-    def _lab_signal_snapshot(self):
-        raw = self.latest_spectrometer_payload if isinstance(self.latest_spectrometer_payload, dict) else {}
-        return {
-            "value": self.current_voltage,
-            "absorbance": self.current_absorbance,
-            "status": self.spectrometer_status,
-            "simulated": bool(raw.get("simulated", False)),
-            "valid": bool(raw.get("valid", False)),
-            "pollution_value": raw.get("value"),
-            "waypoint_seq": raw.get("waypoint_seq"),
-            "timestamp": raw.get("timestamp"),
-            "raw": self._spectrometer_raw_summary(raw),
-        }
-
     @staticmethod
     def _spectrometer_raw_summary(raw):
         if not isinstance(raw, dict):
@@ -3532,91 +2778,6 @@ class WebConfigServer(object):
             sanitized["raw"] = WebConfigServer._spectrometer_raw_summary(raw)
         sanitized.pop("droplets", None)
         return sanitized
-
-    def _lab_status_snapshot(self):
-        lab_config = self._current_lab_config()
-        status = copy.deepcopy(self.lab_status)
-        status["sampling"] = self._lab_sampling_snapshot(lab_config)
-        status["signal"] = self._lab_signal_snapshot()
-        status["trigger_status"] = dict(self.latest_trigger_status)
-        return status
-
-    def _push_lab_mission(self, lab_config):
-        """把实验虚拟航线下发给 lab_sim 节点 (mission 指令)。"""
-        if not self.lab_sim_command_pub:
-            return
-        runtime_mission = _lab_runtime_mission((lab_config.get("mission", {}) or {}))
-        waypoints = runtime_mission.get("waypoints", [])
-        msg = String()
-        msg.data = json.dumps({"cmd": "mission", "waypoints": waypoints, "start": False}, ensure_ascii=False)
-        self.lab_sim_command_pub.publish(msg)
-
-    def _lab_sim_status_cb(self, msg):
-        """Handle simulated lab navigation state and feed the map/data path."""
-        try:
-            data = json.loads(msg.data)
-        except Exception:
-            return
-        if not isinstance(data, dict):
-            return
-
-        virtual_propulsion = data.get("virtual_propulsion", {})
-        if not isinstance(virtual_propulsion, dict):
-            virtual_propulsion = {}
-        mission = data.get("mission", {})
-        if not isinstance(mission, dict):
-            mission = {}
-        self.lab_status = {
-            "enabled": True,
-            "running": bool(data.get("running", False)),
-            "position_source": "lab_sim",
-            "speed_mps": float(data.get("speed_mps", 0.0) or 0.0),
-            "heading_deg": float(data.get("heading_deg", 0.0) or 0.0),
-            "mission": {
-                "active": bool(mission.get("active", False)),
-                "total": int(mission.get("total", 0) or 0),
-                "target_seq": mission.get("target_seq"),
-                "reached_count": int(mission.get("reached_count", 0) or 0),
-                "completed": bool(mission.get("completed", False)),
-                "waiting_sampling_done": bool(mission.get("waiting_sampling_done", False)),
-            },
-            "virtual_propulsion": {
-                "left": float(virtual_propulsion.get("left", 0.0) or 0.0),
-                "right": float(virtual_propulsion.get("right", 0.0) or 0.0),
-                "real_output_enabled": bool(virtual_propulsion.get("real_output_enabled", False)),
-            },
-        }
-        lab_cfg = self._current_lab_config()
-        allow_sim_pos = not (
-            lab_cfg.get("enabled")
-            and lab_cfg.get("position_source", "lab_sim") != "lab_sim"
-        )
-        position = make_lab_position_snapshot(
-            data.get("lat"),
-            data.get("lng"),
-            data.get("alt"),
-            timestamp=data.get("timestamp"),
-        )
-        if position and allow_sim_pos:
-            position["speed_mps"] = self.lab_status["speed_mps"]
-            position["heading_deg"] = self.lab_status["heading_deg"]
-            position["virtual_propulsion"] = dict(self.lab_status["virtual_propulsion"])
-            position["monotonic_ms"] = round(time.monotonic() * 1000.0, 3)
-            self.current_position = position
-            self.live_track_points.append(position)
-            if len(self.live_track_points) > MAX_LIVE_TRACK_POINTS:
-                self.live_track_points = self.live_track_points[-MAX_LIVE_TRACK_POINTS:]
-            with self._sample_lifecycle_lock:
-                self._record_gnss_track_point(position, valid=True)
-                if self._data_recording_active():
-                    self.data_manager.add_track_point(position)
-            if self.socketio:
-                self.socketio.emit("map_position", position)
-        with self._sample_lifecycle_lock:
-            if self.data_recording_source == "lab" and not self._lab_mission_recording_active():
-                self._stop_data_recording_if_active()
-        if self.socketio:
-            self.socketio.emit("lab_status", self._lab_status_snapshot())
 
     def _ensure_gnss_preroll_buffer(self):
         buf = getattr(self, "_gps_preroll_buffer", None)
@@ -3688,7 +2849,7 @@ class WebConfigServer(object):
             "gps_fix_type": pos.get("gps_fix_type"),
             "hdop": finite(pos.get("hdop")),
             "position_source": source,
-            "simulated": bool(pos.get("simulated", source == "lab_sim")),
+            "simulated": False,
             "valid": resolved_valid,
             "preroll": bool(pos.get("preroll", default_preroll)),
         }
@@ -3742,9 +2903,6 @@ class WebConfigServer(object):
             evidence = json.loads(msg.data)
             if isinstance(evidence, dict) and isinstance(evidence.get('records'), dict):
                 self._gps_evidence = evidence
-                lab = self._current_lab_config()
-                if lab.get("enabled") and lab.get("position_source", "lab_sim") == "lab_sim":
-                    return
                 diag = self._gps_diagnostics_snapshot()
                 is_valid = bool(diag.get('map_position_valid'))
                 with self._ensure_gnss_track_lock():
@@ -3780,16 +2938,8 @@ class WebConfigServer(object):
         return position
 
     def _gps_cb(self, msg):
-        """GPS 回调：缓存 WGS84 船位，并生成高德展示用 GCJ-02 坐标。
-
-        实验模式 (position_source=lab_sim) 下忽略真实 GPS, 由 lab_sim 独占船位,
-        避免真实 GPS 与虚拟船位同时写入导致地图船位跳变。
-        """
-        # Separate hardware fix from the display position, even in lab_real mode.
+        """GPS 回调：缓存 WGS84 船位，并生成高德展示用 GCJ-02 坐标。"""
         self._latest_real_gps = navsat_position(msg)
-        lab = self._current_lab_config()
-        if lab.get("enabled") and lab.get("position_source", "lab_sim") == "lab_sim":
-            return
         if not self._gps_diagnostics_snapshot()['map_position_valid']:
             with self._ensure_gnss_track_lock():
                 prev_valid = getattr(self, '_last_gps_valid_state', None)
@@ -3812,7 +2962,6 @@ class WebConfigServer(object):
             getattr(msg, "longitude", None),
             getattr(msg, "altitude", None),
             source="real",
-            lab_mode=False,
         )
         if not position:
             return
@@ -4021,13 +3170,12 @@ class WebConfigServer(object):
         live_data["route_waypoints"] = self.route_waypoints
         return live_data
 
-    def _build_live_surface(self, metric="auto", size=DEFAULT_SURFACE_SIZE, power=2.0, include_lab=False):
+    def _build_live_surface(self, metric="auto", size=DEFAULT_SURFACE_SIZE, power=2.0):
         return self._build_idw_surface(
             self._current_live_mission_data(),
             metric,
             size=size,
             power=power,
-            include_lab=include_lab,
         )
 
     @staticmethod
@@ -4064,8 +3212,6 @@ class WebConfigServer(object):
             flags.append("gps_invalid")
         if quality.get("baseline_set") is False:
             flags.append("baseline_unset")
-        if point.get("lab_mode"):
-            flags.append("lab_mode")
         return "|".join(flags)
 
     @staticmethod
@@ -4115,11 +3261,9 @@ class WebConfigServer(object):
             return str(label), str(unit)
         return "absorbance", ""
 
-    def _point_surface_exclusion_reason(self, point, metric="auto", include_lab=False):
+    def _point_surface_exclusion_reason(self, point, metric="auto"):
         if not isinstance(point, dict):
             return "invalid_point"
-        if point.get("lab_mode") and not include_lab:
-            return "lab_excluded"
         coord = self._point_display_coord(point)
         if not coord:
             return "missing_gps"
@@ -4128,7 +3272,7 @@ class WebConfigServer(object):
         quality = quality if isinstance(quality, dict) else {}
         if quality.get("spectrometer_valid") is False:
             return "spectrometer_invalid"
-        if quality.get("gps_valid") is False and not (include_lab and point.get("lab_mode")):
+        if quality.get("gps_valid") is False:
             return "gps_invalid"
 
         raw_value = self._surface_raw_metric_value(point, metric)
@@ -4153,11 +3297,10 @@ class WebConfigServer(object):
                 return "above_max_valid"
         return ""
 
-    def _point_surface_contract(self, point, metric="auto", include_lab=False):
+    def _point_surface_contract(self, point, metric="auto"):
         reason = self._point_surface_exclusion_reason(
             point,
             metric,
-            include_lab=include_lab,
         )
         return not bool(reason), reason
 
@@ -4167,7 +3310,7 @@ class WebConfigServer(object):
         writer.writerow([
             "timestamp", "voltage", "absorbance", "concentration",
             "concentration_unit", "metric_used", "wgs84_lat", "wgs84_lng",
-            "gcj02_lat", "gcj02_lng", "position_source", "lab_mode",
+            "gcj02_lat", "gcj02_lng", "position_source",
             "waypoint_seq", "step_index", "loop_index", "pollutant_name",
             "method_name", "calibration_id", "quality_flags",
             "valid_for_surface", "excluded_reason",
@@ -4178,7 +3321,6 @@ class WebConfigServer(object):
             valid_for_surface, excluded_reason = self._point_surface_contract(
                 point,
                 "auto",
-                include_lab=False,
             )
             writer.writerow([
                 point.get("timestamp", ""), point.get("voltage", ""),
@@ -4186,7 +3328,7 @@ class WebConfigServer(object):
                 point.get("concentration_unit", ""), point.get("metric_used", ""),
                 wgs84.get("lat", ""), wgs84.get("lng", ""),
                 gcj02.get("lat", ""), gcj02.get("lng", ""),
-                point.get("position_source", ""), point.get("lab_mode", False),
+                point.get("position_source", ""),
                 point.get("waypoint_seq", ""), point.get("step_index", ""),
                 point.get("loop_index", ""), point.get("pollutant_name", ""),
                 point.get("method_name", ""), point.get("calibration_id", ""),
@@ -4307,7 +3449,7 @@ class WebConfigServer(object):
         source = window.get("position_source") or start.get("position_source")
         return [
             mission_id, window.get("sample_name"), window.get("start_time") or window.get("timestamp_start"), lat, lng,
-            source, bool(window.get("simulated")) or source == "lab_sim",
+            source, bool(window.get("simulated")),
             window.get("outcome") or ("running" if window.get("state") == "open" else "unknown"),
         ]
 
@@ -4396,7 +3538,7 @@ class WebConfigServer(object):
             archive_file.close()
             raise
 
-    def _build_map_meta(self, mission_data, metric="auto", include_lab=False, surface=None):
+    def _build_map_meta(self, mission_data, metric="auto", surface=None):
         data = mission_data or {}
         excluded_reasons = {}
         valid_count = 0
@@ -4408,7 +3550,7 @@ class WebConfigServer(object):
             excluded_reasons[reason] = excluded_reasons.get(reason, 0) + 1
 
         for point in data.get("data_points", []) or []:
-            reason = self._point_surface_exclusion_reason(point, metric, include_lab=include_lab)
+            reason = self._point_surface_exclusion_reason(point, metric)
             if reason:
                 count(reason)
                 continue
@@ -4427,7 +3569,6 @@ class WebConfigServer(object):
             "valid_surface_point_count": valid_count,
             "excluded_count": sum(excluded_reasons.values()),
             "excluded_reasons": excluded_reasons,
-            "include_lab": bool(include_lab),
             "idw": {
                 "size": DEFAULT_SURFACE_SIZE,
                 "power": 2.0,
@@ -4446,7 +3587,7 @@ class WebConfigServer(object):
             })
         return meta
 
-    def _build_mission_geojson(self, mission_data, metric="auto", include_lab=False):
+    def _build_mission_geojson(self, mission_data, metric="auto"):
         features = []
         data = mission_data or {}
         route_coords = []
@@ -4472,8 +3613,6 @@ class WebConfigServer(object):
 
         track_coords = []
         for point in data.get("track_points", []) or []:
-            if point.get("lab_mode") and not include_lab:
-                continue
             coord = self._point_display_coord(point)
             if coord:
                 track_coords.append([coord[0], coord[1]])
@@ -4485,8 +3624,6 @@ class WebConfigServer(object):
             })
 
         for point in data.get("data_points", []) or []:
-            if point.get("lab_mode") and not include_lab:
-                continue
             coord = self._point_display_coord(point)
             value = _extract_metric_value(point, metric)
             if not coord or value is None:
@@ -4494,7 +3631,6 @@ class WebConfigServer(object):
             valid_for_surface, excluded_reason = self._point_surface_contract(
                 point,
                 metric,
-                include_lab=include_lab,
             )
             features.append({
                 "type": "Feature",
@@ -4518,20 +3654,19 @@ class WebConfigServer(object):
                     "step_index": point.get("step_index"),
                     "loop_index": point.get("loop_index"),
                     "position_source": point.get("position_source", "none"),
-                    "lab_mode": bool(point.get("lab_mode", False)),
                 },
             })
         return {
             "type": "FeatureCollection",
             "features": features,
-            "meta": self._build_map_meta(data, metric, include_lab=include_lab),
+            "meta": self._build_map_meta(data, metric),
             "properties": {
                 "mission_id": data.get("mission_id"),
                 "name": data.get("name"),
             },
         }
 
-    def _build_idw_surface(self, mission_data, metric="auto", size=DEFAULT_SURFACE_SIZE, power=2.0, include_lab=False):
+    def _build_idw_surface(self, mission_data, metric="auto", size=DEFAULT_SURFACE_SIZE, power=2.0):
         try:
             size = int(size)
         except (TypeError, ValueError):
@@ -4542,9 +3677,6 @@ class WebConfigServer(object):
         except (TypeError, ValueError):
             power = 2.0
         power = max(0.5, min(5.0, power))
-        water_area = normalize_lab_water_area(self.config_manager.get().get("lab_mode", {}).get("water_area", {}))
-        polygon = water_area.get("polygon", [])
-        mask_enabled = bool(water_area.get("enabled")) and len(polygon) >= 3
 
         valid_points = []
         excluded_reasons = {}
@@ -4557,7 +3689,6 @@ class WebConfigServer(object):
             reason = self._point_surface_exclusion_reason(
                 point,
                 metric,
-                include_lab=include_lab,
             )
             if reason:
                 count_excluded(reason)
@@ -4588,12 +3719,11 @@ class WebConfigServer(object):
                 "excluded_count": sum(excluded_reasons.values()),
                 "excluded_reasons": excluded_reasons,
                 "masked_count": 0,
-                "water_area": water_area,
                 "metric_label": metric_label,
                 "unit": unit,
                 "size": size,
                 "power": power,
-                "meta": self._build_map_meta(mission_data, metric, include_lab=include_lab, surface={
+                "meta": self._build_map_meta(mission_data, metric, surface={
                     "valid": False,
                     "point_count": len(valid_points),
                     "min": min(values) if values else None,
@@ -4610,14 +3740,10 @@ class WebConfigServer(object):
         lng_span = max(max_lng - min_lng, 0.00001)
         lat_span = max(max_lat - min_lat, 0.00001)
         grid = []
-        masked_count = 0
         for yi in range(size):
             lat = min_lat + lat_span * yi / float(size - 1)
             for xi in range(size):
                 lng = min_lng + lng_span * xi / float(size - 1)
-                if mask_enabled and not _point_in_polygon(lat, lng, polygon):
-                    masked_count += 1
-                    continue
                 exact = None
                 weighted_sum = 0.0
                 weight_total = 0.0
@@ -4645,13 +3771,12 @@ class WebConfigServer(object):
             "point_count": len(valid_points),
             "excluded_count": sum(excluded_reasons.values()),
             "excluded_reasons": excluded_reasons,
-            "masked_count": masked_count,
-            "water_area": water_area,
+            "masked_count": 0,
             "metric_label": metric_label,
             "unit": unit,
             "size": size,
             "power": power,
-            "meta": self._build_map_meta(mission_data, metric, include_lab=include_lab, surface={
+            "meta": self._build_map_meta(mission_data, metric, surface={
                 "valid": True,
                 "point_count": len(valid_points),
                 "min": min(values),
@@ -5271,7 +4396,6 @@ class WebConfigServer(object):
             metric = request.args.get("metric", "auto")
             size = request.args.get("size", DEFAULT_SURFACE_SIZE)
             power = request.args.get("power", 2.0)
-            include_lab = str(request.args.get("include_lab", "")).strip().lower() in ("1", "true", "yes", "on")
             return jsonify({
                 "success": True,
                 "data": {
@@ -5279,14 +4403,12 @@ class WebConfigServer(object):
                     "track_points": self.live_track_points[-MAX_LIVE_TRACK_POINTS:],
                     "route_waypoints": self.route_waypoints,
                     "data_points": self._current_live_samples(),
-                    "surface": self._build_live_surface(metric, size=size, power=power, include_lab=include_lab),
+                    "surface": self._build_live_surface(metric, size=size, power=power),
                     "metric_config": self._current_metric_config(),
                     "mapping_profile": self._current_mapping_profile(),
                     "survey_status": self._survey_status_snapshot(),
                     "mission_status": self.mission_status,
                     "automation_running": self.automation_running,
-                    "lab_config": self._current_lab_config(),
-                    "lab_status": self._lab_status_snapshot(),
                 },
             })
 
@@ -5295,166 +4417,10 @@ class WebConfigServer(object):
             metric = request.args.get("metric", "auto")
             size = request.args.get("size", DEFAULT_SURFACE_SIZE)
             power = request.args.get("power", 2.0)
-            include_lab = str(request.args.get("include_lab", "")).strip().lower() in ("1", "true", "yes", "on")
             return jsonify({
                 "success": True,
-                "data": self._build_live_surface(metric, size=size, power=power, include_lab=include_lab),
+                "data": self._build_live_surface(metric, size=size, power=power),
             })
-
-        @self.app.route('/api/lab/config', methods=['GET'])
-        def get_lab_config():
-            return jsonify({
-                "success": True,
-                "data": self._current_lab_config(),
-                "status": self._lab_status_snapshot(),
-            })
-
-        @self.app.route('/api/lab/config', methods=['POST'])
-        def save_lab_config():
-            data = json_object()
-            if data is None:
-                return jsonify({"success": False, "message": "request body must be a JSON object"}), 400
-            try:
-                normalized = normalize_lab_config(data, allow_legacy_bare=False)
-            except (ModelParseError, CoordinateError) as exc:
-                return jsonify(_coordinate_error_response(exc)), 400
-            if self.config_manager.update({"lab_mode": normalized}):
-                if self.lab_sim_command_pub:
-                    msg = String()
-                    msg.data = json.dumps({"cmd": "config", "config": _lab_runtime_config(normalized)}, ensure_ascii=False)
-                    self.lab_sim_command_pub.publish(msg)
-                return jsonify({"success": True, "message": "lab config saved", "data": normalized})
-            return jsonify({"success": False, "message": "save failed"}), 500
-
-        @self.app.route('/api/lab/start', methods=['POST'])
-        def start_lab_sim():
-            lab_config = self._current_lab_config()
-            if not lab_config.get("enabled", False):
-                lab_config["enabled"] = True
-                self.config_manager.update({"lab_mode": lab_config})
-            if self.lab_sim_command_pub:
-                runtime_config = _lab_runtime_config(lab_config)
-                waypoints = (runtime_config.get("mission", {}) or {}).get("waypoints", [])
-                payload = {"cmd": "start", "config": runtime_config, "reset_to_start": True}
-                if waypoints:
-                    payload["waypoints"] = waypoints
-                msg = String()
-                msg.data = json.dumps(payload, ensure_ascii=False)
-                self.lab_sim_command_pub.publish(msg)
-            self.lab_status.update({
-                "enabled": True,
-                "running": True,
-                "position_source": lab_config.get("position_source", "lab_sim"),
-            })
-            return jsonify({"success": True, "message": "lab simulation started", "data": self._lab_status_snapshot()})
-
-        @self.app.route('/api/lab/stop', methods=['POST'])
-        def stop_lab_sim():
-            if self.lab_sim_command_pub:
-                msg = String()
-                msg.data = json.dumps({"cmd": "stop"}, ensure_ascii=False)
-                self.lab_sim_command_pub.publish(msg)
-            self.lab_status["running"] = False
-            self.lab_status["virtual_propulsion"] = {"left": 0.0, "right": 0.0, "real_output_enabled": False}
-            return jsonify({"success": True, "message": "lab simulation stopped", "data": self._lab_status_snapshot()})
-
-        @self.app.route('/api/lab/status', methods=['GET'])
-        def get_lab_status():
-            return jsonify({
-                "success": True,
-                "data": {
-                    "config": self._current_lab_config(),
-                    "status": self._lab_status_snapshot(),
-                    "position": self._map_position_snapshot(),
-                    "track_points": self.live_track_points[-MAX_LIVE_TRACK_POINTS:],
-                },
-            })
-
-        @self.app.route('/api/lab/water-area', methods=['GET'])
-        def get_lab_water_area():
-            return jsonify({
-                "success": True,
-                "data": self._current_lab_config().get("water_area", {"enabled": False, "polygon": []}),
-            })
-
-        @self.app.route('/api/lab/water-area', methods=['POST'])
-        def save_lab_water_area():
-            data = json_object()
-            if data is None:
-                return jsonify({"success": False, "message": "request body must be a JSON object"}), 400
-            lab = self._current_lab_config()
-            try:
-                lab["water_area"] = normalize_lab_water_area(data, allow_legacy_bare=False)
-            except (ModelParseError, CoordinateError) as exc:
-                return jsonify(_coordinate_error_response(exc)), 400
-            if self.config_manager.update({"lab_mode": lab}):
-                return jsonify({"success": True, "message": "water area saved", "data": lab["water_area"]})
-            return jsonify({"success": False, "message": "save failed"}), 500
-
-        @self.app.route('/api/lab/mission', methods=['POST'])
-        def save_lab_mission():
-            """保存实验虚拟航线 (Web 绘制)。整体覆盖 lab_mode.mission。"""
-            data = json_object()
-            if data is None:
-                return jsonify({"success": False, "message": "请求体应为 JSON 对象"}), 400
-            lab = self._current_lab_config()
-            try:
-                lab["mission"] = normalize_lab_mission(data, allow_legacy_bare=False)
-            except (ModelParseError, CoordinateError) as exc:
-                return jsonify(_coordinate_error_response(exc)), 400
-            if self.config_manager.update({"lab_mode": lab}):
-                self._push_lab_mission(lab)
-                return jsonify({"success": True, "message": "实验航线已保存",
-                                "data": lab["mission"]})
-            return jsonify({"success": False, "message": "保存失败"}), 500
-
-        @self.app.route('/api/lab/route/auto-scan', methods=['POST'])
-        def generate_lab_auto_scan_route():
-            data = json_object()
-            if data is None:
-                return jsonify({"success": False, "message": "request body must be a JSON object"}), 400
-            try:
-                route_data = build_auto_scan_route_response(data)
-            except (ModelParseError, CoordinateError) as exc:
-                return jsonify(_coordinate_error_response(exc)), 400
-            saved = False
-            if not route_data["preview"]:
-                lab = self._current_lab_config()
-                lab["mission"] = {"waypoints": route_data["route_waypoints"], "center": None}
-                if not self.config_manager.update({"lab_mode": lab}):
-                    return jsonify({"success": False, "message": "save failed"}), 500
-                self._push_lab_mission(lab)
-                saved = True
-            response_data = dict(route_data)
-            response_data["saved"] = saved
-            return jsonify({"success": True, "message": "auto-scan route generated", "data": response_data})
-
-        @self.app.route('/api/lab/mission/import-qgc', methods=['POST'])
-        def import_lab_mission_from_qgc():
-            """从飞控当前缓存航点 (route_waypoints) 导入为实验虚拟航线。"""
-            waypoints = []
-            for wp in (self.route_waypoints or []):
-                coord = wp.get("wgs84") if isinstance(wp, dict) else None
-                if not isinstance(coord, dict):
-                    continue
-                try:
-                    pair = CoordinatePair.from_wgs84(parse_coordinate(
-                        coord.get("lat"),
-                        coord.get("lng"),
-                        coord.get("alt"),
-                    ))
-                except CoordinateError:
-                    continue
-                waypoints.append(_coordinate_payload(pair))
-            if not waypoints:
-                return jsonify({"success": False, "message": "无可导入航点 (飞控未上传 mission)"}), 400
-            lab = self._current_lab_config()
-            lab["mission"] = normalize_lab_mission({"waypoints": waypoints}, allow_legacy_bare=False)
-            if self.config_manager.update({"lab_mode": lab}):
-                self._push_lab_mission(lab)
-                return jsonify({"success": True, "message": "已从 QGC 导入 %d 个航点" % len(waypoints),
-                                "data": lab["mission"]})
-            return jsonify({"success": False, "message": "保存失败"}), 500
 
         # 任务控制 API
         @self.app.route('/api/gps/diagnostics', methods=['GET'])
@@ -6295,10 +5261,9 @@ class WebConfigServer(object):
             if not data:
                 return jsonify({"success": False, "message": "任务不存在"}), 404
             metric = request.args.get("metric", "auto")
-            include_lab = _include_lab_from_request(data, request.args.get("include_lab"))
             payload = {
                 "success": True,
-                "data": self._build_mission_geojson(data, metric, include_lab=include_lab),
+                "data": self._build_mission_geojson(data, metric),
             }
             if self._is_download_request():
                 return self._json_download_response(payload, (data.get('file_stem') or f"mission_{mission_id}") + '.geojson')
@@ -6312,10 +5277,9 @@ class WebConfigServer(object):
             metric = request.args.get("metric", "auto")
             size = request.args.get("size", DEFAULT_SURFACE_SIZE)
             power = request.args.get("power", 2.0)
-            include_lab = _include_lab_from_request(data, request.args.get("include_lab"))
             payload = {
                 "success": True,
-                "data": self._build_idw_surface(data, metric, size=size, power=power, include_lab=include_lab),
+                "data": self._build_idw_surface(data, metric, size=size, power=power),
             }
             if self._is_download_request():
                 return self._json_download_response(payload, (data.get('file_stem') or f"mission_{mission_id}") + '_surface.json')
@@ -7037,10 +6001,7 @@ class WebConfigServer(object):
             return
 
         config = self.config_manager.get()
-        lab_config = normalize_lab_config(config.get('lab_mode', {}))
         pid_mode = config.get('pump_settings', {}).get('pid_mode', True)
-        if lab_config.get("enabled") and lab_config.get("bypass_pid_wait"):
-            pid_mode = False
         steps_data = {
             'source': 'web',
             'attempt_id': uuid.uuid4().hex if transaction_only else None,
@@ -7055,12 +6016,7 @@ class WebConfigServer(object):
                 default_speed=config.get('pump_settings', {}).get('default_speed', 60),
             ),
             "waypoint_sampling": config.get('waypoint_sampling', {}),
-            "lab_mode": bool(lab_config.get("enabled", False)),
-            "position_source": lab_config.get("position_source", "lab_sim") if lab_config.get("enabled") else "real",
-            "lab_options": {
-                "bypass_pid_wait": bool(lab_config.get("bypass_pid_wait", False)),
-                "real_propulsion_enabled": bool(lab_config.get("real_propulsion_enabled", False)),
-            },
+            "position_source": "real",
         }
         msg = String()
         msg.data = json.dumps(steps_data)

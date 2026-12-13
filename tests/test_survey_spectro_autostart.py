@@ -47,7 +47,6 @@ class SurveySpectroAutostartTests(unittest.TestCase):
                 'survey_continuous_mode': True,
             },
             'waypoint_sampling': {},
-            'lab_mode': {'enabled': False},
         }
         trig._get_waypoint_sampling_config = lambda cfg, wp: {
             'enabled': True, 'loop_count': 1, 'retry_count': 0,

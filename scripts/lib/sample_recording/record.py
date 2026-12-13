@@ -54,46 +54,41 @@ def position_local_age_s(position, now=None):
     return (time.monotonic() if now is None else now) - received
 
 
-def freeze_position(position, max_age_s=2.0, simulated=False):
+def freeze_position(position, max_age_s=2.0):
     p = copy.deepcopy(position or {})
     lat, lon = finite(p.get('lat')), finite(p.get('lon', p.get('lng')))
     if lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise ValueError('gps_invalid_coordinates')
-    if simulated:
-        age = 0.0
-    else:
-        if finite(p.get('fix_status')) is None or p['fix_status'] < 0:
-            raise ValueError('gps_no_fix')
-        # Coordinate validity uses only the Jetson-local monotonic receive
-        # time. header.stamp belongs to the FCU/MAVROS clock domain and stays
-        # diagnostic-only; a wall-clock offset must not reject a fresh fix.
-        elapsed = position_local_age_s(p)
-        if elapsed is None:
-            raise ValueError('gps_missing_receive_time')
-        limit = finite(max_age_s)
-        limit = limit if limit is not None and limit > 0 else 2.0
-        if elapsed < 0 or elapsed > limit:
-            raise ValueError('gps_stale')
-        age = elapsed
+    if finite(p.get('fix_status')) is None or p['fix_status'] < 0:
+        raise ValueError('gps_no_fix')
+    # Coordinate validity uses only the Jetson-local monotonic receive
+    # time. header.stamp belongs to the FCU/MAVROS clock domain and stays
+    # diagnostic-only; a wall-clock offset must not reject a fresh fix.
+    elapsed = position_local_age_s(p)
+    if elapsed is None:
+        raise ValueError('gps_missing_receive_time')
+    limit = finite(max_age_s)
+    limit = limit if limit is not None and limit > 0 else 2.0
+    if elapsed < 0 or elapsed > limit:
+        raise ValueError('gps_stale')
+    age = elapsed
     p.update(lat=lat, lon=lon, lng=lon, position_age_s=age,
-             position_source='lab_sim' if simulated else 'gps')
+             position_source='gps')
     return p
 
 
-def bind_context(context, position, max_age_s=2.0, simulated=False):
+def bind_context(context, position, max_age_s=2.0):
     """Freeze optional start coordinates; GPS validity never blocks real sampling."""
     if context.get('record_id'):
         return context
     try:
-        snapshot = freeze_position(position, max_age_s, simulated)
+        snapshot = freeze_position(position, max_age_s)
     except ValueError as exc:
-        if simulated:
-            raise
         source = context.get('source') or 'unknown'
         snapshot = {'position_source': str(source) + '_no_gps'}
         context['gps_rejection_reason'] = str(exc)
     context.update(record_id=uuid.uuid4().hex, timestamp_start=time.time(),
-                   gps_snapshot=snapshot, simulated=bool(simulated), gps_required=False)
+                   gps_snapshot=snapshot, simulated=False, gps_required=False)
     return context
 
 

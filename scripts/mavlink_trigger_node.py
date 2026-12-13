@@ -57,26 +57,12 @@ try:
 except ImportError:
     WaypointList = None
 from mavros_msgs.srv import SetMode, SetModeRequest
-from scripts.lib.lab_sim.coordinates import Coordinate
 from scripts.lib.sample_recording.record import (
     bind_context, freeze_position, navsat_position, sample_record,
 )
 from scripts.lib.sample_recording.naming import recording_name, sample_name_from_token
 from scripts.lib.payload_protocol import RequestLedger, SAFETY_COMMANDS, request_context
 from scripts.lib.automation_preflight import normalize_calibration_axes, decode_calibration_axes_param
-from scripts.lib.lab_sim.model_config import (
-    Analyte,
-    LabConfigV2,
-    PollutionSource,
-    RouteSnapshot,
-    WaterSnapshot,
-)
-from scripts.lib.lab_sim.model_primitives import CoordinatePairRef, GeoPoint
-from scripts.lib.lab_sim.sampling_service import (
-    SurveySamplingContext,
-    WaypointSamplingContext,
-    generate_sampling_event,
-)
 
 try:
     from usv_ros.srv import ControlCommand
@@ -258,7 +244,6 @@ class MAVLinkTriggerNode(object):
         self.last_linear_speed = 0.0
         self.last_yaw_rate = 0.0
         self._latest_global_position = None
-        self._latest_lab_position = None
         self._last_survey_sample_position = None
         self.waypoint_states = {}
         self.state_lock = threading.Lock()
@@ -325,18 +310,13 @@ class MAVLinkTriggerNode(object):
         self.steps_pub = rospy.Publisher('/usv/automation_steps', String, queue_size=1)
         self.pump_command_pub = rospy.Publisher('/usv/pump_command', String, queue_size=10)
         self.spectrometer_command_pub = rospy.Publisher('/usv/spectrometer_command', String, queue_size=10)
-        self.sample_event_pub = rospy.Publisher('/usv/lab_sim/sample_event', String, queue_size=10)
         self.sample_record_pub = rospy.Publisher('/usv/sample_record', String, queue_size=20)
         self.spectrometer_voltage_pub = rospy.Publisher('/usv/spectrometer_voltage', String, queue_size=10)
-        self.lab_command_pub = rospy.Publisher('/usv/lab_sim/command', String, queue_size=5)
         self.cmd_ack_pub = rospy.Publisher('/usv/mavlink_cmd_ack', Float32MultiArray, queue_size=10)
 
         # Subscribers
         self.state_sub = rospy.Subscriber('/mavros/state', State, self._state_cb)
         self.waypoint_sub = rospy.Subscriber('/mavros/mission/reached', WaypointReached, self._waypoint_cb)
-        # C2: 实验模式下虚拟船到点事件 (独立话题, 仅 lab_mode 生效)
-        self.lab_reached_sub = rospy.Subscriber('/usv/lab_sim/waypoint_reached', String, self._lab_waypoint_cb, queue_size=10)
-        self.lab_position_sub = rospy.Subscriber('/usv/lab_sim/status', String, self._lab_position_cb, queue_size=10)
         self.pump_status_sub = rospy.Subscriber('/usv/pump_status', String, self._pump_status_cb)
         self.automation_status_sub = rospy.Subscriber('/usv/automation_status', String, self._automation_status_cb)
         self.spectrometer_voltage_sub = rospy.Subscriber('/usv/spectrometer_voltage', String, self._spectrometer_voltage_cb)
@@ -633,27 +613,16 @@ class MAVLinkTriggerNode(object):
         with self.state_lock:
             self._latest_global_position = position
 
-    def _bind_sample_position(self, context, position=None, simulated=False):
+    def _bind_sample_position(self, context, position=None):
         try:
             if position is None:
                 position = self._survey_state_snapshot()['position']
             max_age_s = getattr(self, 'sampling_max_position_age_s', 2.0)
-            bind_context(context, position, max_age_s, simulated)
+            bind_context(context, position, max_age_s)
             return True
         except ValueError as exc:
             self._publish_status('sampling_rejected:' + str(exc))
             return False
-
-    def _lab_position_cb(self, msg):
-        try:
-            data = json.loads(msg.data)
-            position = {'lat': data.get('lat'), 'lon': data.get('lng'),
-                        'received_at': time.time(), 'received_monotonic': time.monotonic(),
-                        'position_source': 'lab_sim'}
-        except (ValueError, TypeError, AttributeError):
-            return
-        with self.state_lock:
-            self._latest_lab_position = position
 
     def _imu_cb(self, msg):
         """IMU 回调。"""
@@ -785,12 +754,7 @@ class MAVLinkTriggerNode(object):
         """Build a manual sampling payload from global Web sampling_sequence only."""
         config = config or {}
         sampling_sequence = dict(config.get('sampling_sequence', {}) or {})
-        lab_cfg = config.get('lab_mode', {}) if isinstance(config.get('lab_mode', {}), dict) else {}
-        lab_enabled = bool(lab_cfg.get('enabled', False))
-        lab_bypass_pid = bool(lab_cfg.get('bypass_pid_wait', True))
         pid_mode = config.get('pump_settings', {}).get('pid_mode', True)
-        if lab_enabled and lab_bypass_pid:
-            pid_mode = False
         try:
             loop_count = int(sampling_sequence.get('loop_count', 1))
         except (TypeError, ValueError):
@@ -802,12 +766,7 @@ class MAVLinkTriggerNode(object):
             'pid_precision': config.get('pump_settings', {}).get('pid_precision', 0.1),
             'preflight': config.get('pump_settings', {}).get('preflight', {}),
             'injection_pump_policy': self._sampling_injection_policy(config),
-            'lab_mode': lab_enabled,
-            'position_source': str(lab_cfg.get('position_source', 'lab_sim' if lab_enabled else 'real') or 'real'),
-            'lab_options': {
-                'bypass_pid_wait': lab_bypass_pid,
-                'real_propulsion_enabled': bool(lab_cfg.get('real_propulsion_enabled', False)),
-            },
+            'position_source': 'real',
         }
 
     def _wait_until_stable(self, settle_time):
@@ -839,209 +798,6 @@ class MAVLinkTriggerNode(object):
         rospy.loginfo("Waypoint %d reached", msg.wp_seq)
         self._set_mission_state(MissionState.WAYPOINT_REACHED, str(msg.wp_seq))
         self._publish_status("waypoint_reached:{}".format(msg.wp_seq))
-
-    def _lab_config(self):
-        """读取实验模式配置 (lab_mode 段)。"""
-        cfg = self._load_config() or self._get_default_config()
-        lab = cfg.get('lab_mode', {})
-        return lab if isinstance(lab, dict) else {}
-
-    def _lab_waypoint_cb(self, msg):
-        """C2: 虚拟船到达回调。仅 lab_mode 启用时驱动采样状态机。
-
-        真实任务由飞控原生 mission 触发采样; 实验模式无飞控, 由本回调主动启动。
-        实验采样跳过 set_mode/稳定等待 (无飞控), 数据源按配置走真实设备或模拟生成。
-        """
-        lab = self._lab_config()
-        if not lab.get('enabled', False):
-            return
-        try:
-            data = json.loads(msg.data)
-            seq = int(data.get('seq', 0))
-        except (ValueError, TypeError):
-            return
-        lat = data.get('lat')
-        lng = data.get('lng')
-        rospy.loginfo("Lab virtual waypoint %d reached", seq)
-        self.current_waypoint = seq
-        self._set_mission_state(MissionState.WAYPOINT_REACHED, str(seq))
-        self._publish_status("waypoint_reached:{}".format(seq))
-        # 后台执行实验采样, 避免阻塞回调
-        threading.Thread(
-            target=self._run_lab_sampling,
-            args=(seq, lat, lng, lab), daemon=True).start()
-
-    @staticmethod
-    def _lab_coord_ref(raw, fallback_lat=None, fallback_lng=None):
-        if isinstance(raw, dict) and isinstance(raw.get("wgs84"), dict) and isinstance(raw.get("gcj02"), dict):
-            return CoordinatePairRef.from_dict({"wgs84": raw["wgs84"], "gcj02": raw["gcj02"]}, "$.coordinate")
-        if isinstance(raw, dict) and raw.get("lat") is not None and raw.get("lng") is not None:
-            lat = float(raw["lat"])
-            lng = float(raw["lng"])
-            point = GeoPoint(lat=lat, lng=lng)
-            return CoordinatePairRef(wgs84=point, gcj02=point)
-        if fallback_lat is not None and fallback_lng is not None:
-            point = GeoPoint(lat=float(fallback_lat), lng=float(fallback_lng))
-            return CoordinatePairRef(wgs84=point, gcj02=point)
-        point = GeoPoint(lat=0.0, lng=0.0)
-        return CoordinatePairRef(wgs84=point, gcj02=point)
-
-    @staticmethod
-    def _bounded_droplet_count(lab):
-        raw = lab.get("droplet_count", 12) if isinstance(lab, dict) else 12
-        try:
-            count = int(raw)
-        except (TypeError, ValueError):
-            count = 12
-        return max(3, min(64, count))
-
-    @classmethod
-    def _lab_domain_config(cls, lab, lat, lng):
-        pollution = lab.get('pollution', {}) if isinstance(lab.get('pollution'), dict) else {}
-        mission = lab.get('mission', {}) if isinstance(lab.get('mission'), dict) else {}
-        water_area = lab.get('water_area', {}) if isinstance(lab.get('water_area'), dict) else {}
-        origin = cls._lab_coord_ref(None, lat, lng)
-        source_raw = pollution.get("source") if str(pollution.get('mode', 'center')) == 'manual' else mission.get("center")
-        source = cls._lab_coord_ref(source_raw, lat, lng)
-        waypoints = []
-        for waypoint in mission.get("waypoints", []) or []:
-            waypoints.append(cls._lab_coord_ref(waypoint, lat, lng))
-        if not waypoints:
-            waypoints = [origin]
-        polygon = []
-        for point in water_area.get("polygon", []) or []:
-            polygon.append(cls._lab_coord_ref(point, lat, lng))
-        if len(polygon) < 3:
-            base = origin.wgs84
-            polygon = [
-                cls._lab_coord_ref(None, base.lat, base.lng),
-                cls._lab_coord_ref(None, base.lat + 0.0001, base.lng),
-                cls._lab_coord_ref(None, base.lat, base.lng + 0.0001),
-            ]
-        value_min = _float_or_default(pollution.get('value_min', 0.0), 0.0)
-        value_max = _float_or_default(pollution.get('value_max', 1.0), 1.0)
-        strength = min(1.0, max(0.0, _float_or_default(pollution.get('strength', 1.0), 1.0)))
-        concentration = value_min + (value_max - value_min) * strength
-        analyte_id = str(pollution.get("analyte_id", "sim") or "sim")
-        return LabConfigV2(
-            schema_version=2,
-            coordinate_schema_version=2,
-            droplet_count=cls._bounded_droplet_count(lab),
-            analytes=(Analyte(analyte_id=analyte_id, name=str(pollution.get("name", analyte_id)), unit=str(pollution.get("unit", ""))),),
-            sources=(PollutionSource(source_id="lab-source", position=source, concentrations=((analyte_id, concentration),)),),
-            route=RouteSnapshot(route_id=str(mission.get("route_id", "lab-route")), kind="manual_route", waypoints=tuple(waypoints)),
-            water=WaterSnapshot(snapshot_id=str(water_area.get("snapshot_id", "lab-water")), polygon=tuple(polygon)),
-        )
-
-    @staticmethod
-    def _event_mean(droplets, key):
-        values = [float(item[key]) for item in droplets if item.get("valid") and item.get(key) is not None]
-        if not values:
-            values = [float(item[key]) for item in droplets if item.get(key) is not None]
-        if not values:
-            return 0.0
-        return sum(values) / len(values)
-
-    def _publish_lab_sampling_event(self, seq, lat, lng, lab, context):
-        config = self._lab_domain_config(lab, lat, lng)
-        event = generate_sampling_event(
-            Coordinate(float(lat), float(lng)),
-            config,
-            context=context,
-            seed=int(seq),
-        )
-        event_payload = event.to_dict()
-        droplets = event_payload.get("droplets", [])
-        truth_value = self._event_mean(droplets, "truth_concentration")
-        payload = {
-            "voltage": round(self._event_mean(droplets, "voltage"), 4),
-            "absorbance": round(self._event_mean(droplets, "absorbance"), 4),
-            "value": round(truth_value, 6),
-            "concentration": event_payload["mean"],
-            "status": "ok" if event.valid else "invalid",
-            "waypoint_seq": seq,
-            "lab_mode": True,
-            "simulated": True,
-            "valid": event.valid,
-            "sample_event_id": event.event_id,
-            "sample_event_mode": event.mode,
-            "droplet_count": len(droplets),
-            "valid_count": event.valid_count,
-            "quality_flags": list(event.quality_flags),
-            "timestamp": time.time(),
-        }
-        acquisition = self.current_sampling_context or {}
-        if acquisition.get('record_id'):
-            record = sample_record(acquisition, payload,
-                                   {'concentration': event_payload['mean'], 'unit': config.analytes[0].unit},
-                                   time.time())
-            event_payload['sample_record'] = record
-            payload['sample_record'] = record
-            acquisition['spectrometer'] = copy.deepcopy(record['spectrometer'])
-            acquisition['water_quality'] = copy.deepcopy(record['water_quality'])
-            # Same publisher as started/stopped: no cross-topic ordering assumption.
-            self._publish_status('sampling_measurement:' + json.dumps(record))
-            self._emit_sample_record(acquisition, 'succeeded', 'simulated')
-        self.sample_event_pub.publish(String(json.dumps(event_payload)))
-        self.spectrometer_voltage_pub.publish(String(json.dumps(payload)))
-        return event_payload, payload
-
-    def _run_lab_sampling(self, seq, lat, lng, lab):
-        """实验模式采样: 真实数据源走 automation 服务; 模拟数据源生成有限液滴事件。"""
-        if self.is_sampling or getattr(self, '_sampling_finishing', False):
-            rospy.logwarn("Lab sampling already in progress, skip wp %d", seq)
-            return
-        data_source = str(lab.get('data_source', 'simulated')).strip().lower()
-        self._set_mission_state(MissionState.SAMPLING, str(seq))
-        if data_source == 'real':
-            # 真实采样设备: 复用泵/光谱仪自动化流程
-            self.is_sampling = True
-            self.current_sampling_context = {'waypoint_seq': seq, 'source': 'lab_real'}
-            self._bind_sample_position(self.current_sampling_context)
-            config = self._load_config() or self._get_default_config()
-            steps_data = self._build_manual_steps_payload(config)
-            steps_data['waypoint_seq'] = seq
-            self._prepare_automation_steps(steps_data)
-            context = self.current_sampling_context
-            if not self._start_prepared_automation():
-                reason = context.get('terminal_reason') or 'lab_real_start_failed'
-                self._cleanup_sampling_attempt(context, reason)
-                self._emit_sample_record(context, 'failed', reason)
-                self._publish_sampling_result(context, 'failed', reason)
-                self.is_sampling = False
-                self._set_mission_state(MissionState.FAILED, "%d:%s" % (seq, reason))
-                self._publish_status("sampling_stopped")
-            return
-        # 模拟数据源: 生成有限液滴事件, 详情走专用话题, 兼容通路只发一次聚合值。
-        self.current_sampling_context = {'waypoint_seq': seq, 'source': 'lab_sim'}
-        if not self._bind_sample_position(self.current_sampling_context, {'lat': lat, 'lon': lng}, True):
-            return
-        self.is_sampling = True
-        self._publish_status("sampling_started")
-        sim_cfg = lab.get('sim', {}) if isinstance(lab.get('sim'), dict) else {}
-        dwell_s = max(0.0, _float_or_default(sim_cfg.get('sample_dwell_s', 3.0), 3.0))
-        rospy.sleep(dwell_s)
-        _, payload = self._publish_lab_sampling_event(
-            seq,
-            lat,
-            lng,
-            lab,
-            WaypointSamplingContext(waypoint_index=int(seq)),
-        )
-        rospy.loginfo(
-            "Lab simulated sample wp %d: V=%.3f A=%.3f value=%.3f",
-            seq,
-            payload["voltage"],
-            payload["absorbance"],
-            payload["value"],
-        )
-        self._set_mission_state(MissionState.SAMPLING_DONE, str(seq))
-        self._publish_status("sampling_stopped")
-        self.current_sampling_context = None
-        self.is_sampling = False
-        if hasattr(self, "lab_command_pub"):
-            command = {"cmd": "mission_complete", "waypoint_seq": int(seq)}
-            self.lab_command_pub.publish(String(json.dumps(command)))
 
     def _handle_completion(self, success=True, reason='finished', expected_context=None, cancelled=False):
         with self.state_lock:
@@ -2704,14 +2460,10 @@ class MAVLinkTriggerNode(object):
         gate = self._survey_gate_config(config)
         snapshot = self._survey_state_snapshot()
         position = snapshot["position"]
-        lab = (config or {}).get('lab_mode') or {}
-        simulated = lab.get('enabled') and lab.get('data_source', 'simulated') == 'simulated'
-        if simulated:
-            position = dict(getattr(self, '_latest_lab_position', None) or position)
         last_position = snapshot["last_position"]
         speed = snapshot["speed"]
 
-        # 已废弃的分光门禁已移除：走航改为预准备阶段自动启动分光并校验。
+        # 已废弃的分光门禁已移除：走航改为预准备阶段自动启动分光并校验；连续走航预准备也不检查 GPS。
         if continuous:
             return True, ""
 
@@ -2722,7 +2474,7 @@ class MAVLinkTriggerNode(object):
         if gate["survey_max_position_age_s"] > 0:
             max_age = min(max_age, gate["survey_max_position_age_s"])
         try:
-            position = freeze_position(position, max_age, simulated)
+            position = freeze_position(position, max_age)
         except ValueError:
             position = {}
 
@@ -2789,33 +2541,6 @@ class MAVLinkTriggerNode(object):
         if not gate_ok:
             self._publish_status("survey_gate_skipped:{}".format(gate_reason))
             return "skipped"
-
-        lab = config.get('lab_mode', {}) if isinstance(config.get('lab_mode', {}), dict) else {}
-        if lab.get('enabled', False) and str(lab.get('data_source', 'simulated')).strip().lower() == 'simulated':
-            position = dict(getattr(self, '_latest_lab_position', None) or self._survey_state_snapshot()["position"])
-            lat = position.get("lat")
-            lng = position.get("lon", position.get("lng"))
-            if lat is None or lng is None:
-                self._publish_status("survey_gate_skipped:no_gps")
-                return "skipped"
-            if not self._set_survey_sampling_flags(True):
-                return 'skipped'
-            if not self._bind_sample_position(self.current_sampling_context, position, True):
-                self._set_survey_sampling_flags(False)
-                return 'skipped'
-            self._publish_status("sampling_started")
-            self._publish_lab_sampling_event(
-                int(self.current_waypoint),
-                lat,
-                lng,
-                lab,
-                SurveySamplingContext(segment_index=int(self.current_waypoint)),
-            )
-            self._remember_survey_sample_position()
-            self._set_survey_sampling_flags(False)
-            self._set_mission_state(MissionState.SURVEYING, "{:.1f}".format(getattr(self, "_survey_interval", 5.0)))
-            self._publish_status("sampling_stopped")
-            return "started"
 
         steps_data = self._build_steps_payload(config, self.current_waypoint)
         steps_data['loop_count'] = 0 if continuous else 1
@@ -3078,10 +2803,7 @@ class MAVLinkTriggerNode(object):
                 if not self.is_sampling and not getattr(self, '_survey_draining', False):
                     config = self._load_config() or self._get_default_config()
                     gate = self._survey_gate_config(config)
-                    lab = config.get('lab_mode', {}) if isinstance(config.get('lab_mode', {}), dict) else {}
-                    is_sim = bool(lab.get('enabled', False)
-                                  and str(lab.get('data_source', 'simulated')).strip().lower() == 'simulated')
-                    continuous = bool(not is_sim and gate.get('survey_continuous_mode', True))
+                    continuous = bool(gate.get('survey_continuous_mode', True))
                     result = self._start_survey_sample_once(config, generation=generation, continuous=continuous)
                     if result == "failed":
                         break
@@ -3113,14 +2835,6 @@ class MAVLinkTriggerNode(object):
             success=success,
             message="Sampling triggered" if success else "Sampling already in progress"
         )
-
-    def _current_lab_mode_code(self):
-        config = self._load_config() or self._get_default_config()
-        lab = config.get('lab_mode', {}) if isinstance(config.get('lab_mode'), dict) else {}
-        if not lab.get('enabled', False):
-            return 0
-        data_source = str(lab.get('data_source', 'simulated') or 'simulated').strip().lower()
-        return 1 if data_source == 'real' else 2
 
     def run(self):
         """主循环。"""
@@ -3206,7 +2920,6 @@ class MAVLinkTriggerNode(object):
                 'executor': self._executor_id,
                 'tcp_session': self._mavlink_tcp_session,
                 'source_monotonic': time.monotonic(),
-                'lab_mode': self._current_lab_mode_code(),
             })
             self._protocol_pub.publish(capability)
 

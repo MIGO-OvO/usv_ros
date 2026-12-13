@@ -20,7 +20,7 @@ npm run dev
 | 路由与公用组件 | `src/App.tsx`、`src/components/ui/` |
 | 监控与健康状态 | `src/pages/Monitor.tsx`、`src/components/system-health-card.tsx` |
 | 载荷手动控制与自动化 | `src/pages/Manual.tsx`、`src/pages/Automation.tsx` |
-| 数据中心、地图与实验航线 | `src/pages/Data.tsx`、`src/pages/Map.tsx`、`src/pages/Lab.tsx` |
+| 数据中心与地图 | `src/pages/Data.tsx`、`src/pages/Map.tsx` |
 | 全局状态 | `src/store.ts` |
 
 API 和 Socket.IO 的字段以 `../scripts/web_config_server.py` 为准，修改时同步核对前端调用和测试。系统健康由 `/usv/system_health` 汇总，经 Socket.IO `system_health` 送到前端。污染物热力图由 Web 地图页面展示。

@@ -137,7 +137,6 @@ class USVMavlinkRouterBridge(object):
         self._session_pub = rospy.Publisher('/usv/mavlink_session', Float32MultiArray, queue_size=5, latch=True)
         self._protocol_at = None
         self._protocol_version = 0
-        self._lab_mode = 0.0
         self._executor_id = ''
         self._executor_session = 0
         self._request_routes = RequestLedger()
@@ -725,10 +724,6 @@ class USVMavlinkRouterBridge(object):
                 self._executor_session = data.get('tcp_session', 0)
                 self._protocol_version = 1 if data.get('version') == 1 and valid else 0
                 self._protocol_at = stamp
-                lab_mode = data.get('lab_mode')
-                if isinstance(lab_mode, (int, float)) and not isinstance(lab_mode, bool) and int(lab_mode) in (0, 1, 2):
-                    self._lab_mode = float(int(lab_mode))
-                    self._field_received_at['USV_LAB'] = stamp
         except (ValueError, TypeError, KeyError):
             pass
 
@@ -1428,7 +1423,6 @@ class USVMavlinkRouterBridge(object):
             (b"USV_EHEAP\x00", health["USV_EHEAP"]),
             (b"USV_ADS\x00\x00\x00", self._ads_state),
             (b"USV_PROTO\x00", float(protocol)),
-            (b"USV_LAB\x00\x00\x00", self._lab_mode),
         )
 
         sent_all = True

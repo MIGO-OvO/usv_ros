@@ -1,12 +1,11 @@
 from pathlib import Path
 
 
-def _position(lat, lng, source="real", lab_mode=False):
+def _position(lat, lng, source="real"):
     return {
         "wgs84": {"lat": lat, "lng": lng, "alt": 0.0},
         "gcj02": {"lat": lat, "lng": lng, "alt": 0.0},
         "position_source": source,
-        "lab_mode": lab_mode,
     }
 
 

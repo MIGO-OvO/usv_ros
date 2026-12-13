@@ -72,7 +72,7 @@ class SamplingContextContractTests(unittest.TestCase):
         for index, position in enumerate((None, gps_position(age=3))):
             with self.subTest(position=position):
                 self.server._latest_real_gps = position
-                self.server.current_position = {'lat': 25, 'lng': 110, 'position_source': 'lab_sim'}
+                self.server.current_position = None
                 with patch.object(self.server, '_publish_steps', return_value={'attempt_id': 'indoor-%d' % index}), \
                         patch.object(self.server, '_call_control_command', return_value=(True, 'accepted', {})) as control:
                     result = self.server.app.test_client().post('/api/mission/start')
@@ -91,7 +91,7 @@ class SamplingContextContractTests(unittest.TestCase):
     def test_web_opt_out_records_no_coordinates_even_with_display_position(self):
         self.server.standalone = False
         self.server._latest_real_gps = None
-        self.server.current_position = {'lat': 25, 'lng': 110, 'position_source': 'lab_sim'}
+        self.server.current_position = {'lat': 25, 'lng': 110, 'position_source': 'stale_display'}
         with patch.object(self.server, '_publish_steps', return_value={'attempt_id': 'indoor'}), \
                 patch.object(self.server, '_call_control_command', return_value=(True, 'accepted', {})) as control:
             response = self.server.app.test_client().post('/api/mission/start', json={'require_gps': False})
@@ -136,9 +136,9 @@ class SamplingContextContractTests(unittest.TestCase):
         self.server._latest_real_gps = None
         self.assertEqual(client.get('/api/gps').get_json()['reason'], 'gps_missing')
 
-    def test_simulated_measurement_persisted_on_ordered_lifecycle_stream(self):
-        context = {'source': 'lab_sim', 'waypoint_seq': 3}
-        bind_context(context, {'lat': 25, 'lng': 110}, simulated=True)
+    def test_manual_measurement_persisted_on_ordered_lifecycle_stream(self):
+        context = {'source': 'manual', 'waypoint_seq': 3}
+        bind_context(context, gps_position())
         self.server._trigger_status_cb(msg('sampling_context:' + json.dumps(context)))
         self.server._trigger_status_cb(msg('sampling_started'))
         window = self.server.current_sample_window
@@ -148,8 +148,8 @@ class SamplingContextContractTests(unittest.TestCase):
         self.server._trigger_status_cb(msg('sampling_stopped'))
         self.assertEqual(window['spectrometer']['measurement']['voltage'], 2.0)
         self.assertEqual(window['water_quality']['concentration'], 1.5)
-        self.assertEqual(window['latitude'], 25)
-        self.assertTrue(window['simulated'])
+        self.assertEqual(window['latitude'], 30)
+        self.assertFalse(window['simulated'])
 
     def test_manual_sample_with_existing_waypoint_is_not_fcu(self):
         self.server._trigger_status_cb(msg('sampling_context:' + json.dumps({'source': 'manual', 'waypoint_seq': 9})))

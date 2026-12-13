@@ -647,8 +647,6 @@ class PumpControlNode(object):
 
         # 自动化诊断上下文
         self._current_auto_step = None
-        self.lab_mode_enabled = False
-        self.lab_options = {}
         self.last_automation_failure = {}
 
         # 当前角度状态
@@ -4202,17 +4200,9 @@ class PumpControlNode(object):
             attempt_id = data.get('attempt_id')
             if attempt_id is not None and (not isinstance(attempt_id, str) or not 1 <= len(attempt_id) <= 64):
                 return False
-            lab_options = data.get("lab_options", {}) if isinstance(data.get("lab_options", {}), dict) else {}
-            self.lab_mode_enabled = bool(data.get("lab_mode", False))
-            self.lab_options = {
-                "bypass_pid_wait": bool(lab_options.get("bypass_pid_wait", True)),
-                "real_propulsion_enabled": bool(lab_options.get("real_propulsion_enabled", False)),
-            }
             self.last_automation_failure = {}
             # Fresh configuration for a new attempt: reset the terminal reason.
             self._reset_terminal()
-            if self.lab_mode_enabled and self.lab_options["bypass_pid_wait"]:
-                pid_mode = False
 
             self.pid_mode = pid_mode
             self.pid_precision = pid_precision
@@ -4990,7 +4980,6 @@ class PumpControlNode(object):
             "step": self._current_auto_step,
             "pending_motors": sorted(engine_status.get("pending_motors", [])),
             "spectrometer_state": self.spectro_state,
-            "lab_mode": bool(self.lab_mode_enabled),
         }
         # Classify the engine error into the unified terminal reason taxonomy.
         #固件主动报告的 PID 失败已在 _on_pid_failure 设置 reason；这里兜底
@@ -5132,8 +5121,6 @@ class PumpControlNode(object):
             "current_loop": reported_loop,
             "total_loops": total_loops,
             "pid_mode": pid_mode,
-            "lab_mode": bool(self.lab_mode_enabled),
-            "lab_options": dict(self.lab_options),
             "pending_motors": list(engine_status.get("pending_motors", [])),
             "last_error": engine_status.get("last_error") or self.last_automation_failure.get("reason", ""),
             "failure": dict(self.last_automation_failure),

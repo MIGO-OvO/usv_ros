@@ -5,7 +5,6 @@ import 'leaflet.heat'
 import { Activity, AlertTriangle, Database, Download, Layers, Loader2, MapPinned, Navigation, RefreshCw, Route, Trash2, Upload, Wifi, WifiOff, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { wgs84Input } from '@/lib/lab-coordinate-adapter'
 import { createOverscaledAmapTileLayer } from '@/lib/map-tiles'
 import { cn } from '@/lib/utils'
 import { useAppStore } from '@/store'
@@ -90,10 +89,6 @@ interface SurfacePayload {
   size?: number
   power?: number
   meta?: MapMeta
-  water_area?: {
-    enabled: boolean
-    polygon: Array<{ lat: number; lng: number }>
-  }
 }
 
 interface MappingProfileConfig {
@@ -129,7 +124,6 @@ interface MapMeta {
   valid_surface_point_count?: number
   excluded_count?: number
   excluded_reasons?: Record<string, number>
-  include_lab?: boolean
   point_count?: number
   min?: number | null
   max?: number | null
@@ -204,7 +198,6 @@ const reasonLabels: Record<string, string> = {
   spectrometer_invalid: '分光无效',
   below_min_valid: '低于量程',
   above_max_valid: '高于量程',
-  lab_excluded: '实验点排除',
   non_finite_metric: '非有限值',
   missing_metric: '缺少指标',
 }
@@ -290,7 +283,6 @@ export default function MapPage() {
   const [loadingMap, setLoadingMap] = useState(false)
   const [missions, setMissions] = useState<MissionMeta[]>([])
   const [selectedMission, setSelectedMission] = useState('')
-  const [includeLab, setIncludeLab] = useState(true)
   const [geojson, setGeojson] = useState<GeoJsonPayload | null>(null)
   const [surface, setSurface] = useState<SurfacePayload | null>(null)
   const [surveyStatus, setSurveyStatus] = useState<SurveyStatus | null>(null)
@@ -341,10 +333,10 @@ export default function MapPage() {
     const metricParam = encodeURIComponent(metric)
     return {
       csv: `/api/data/mission/${mission}/csv`,
-      geojson: `/api/data/mission/${mission}/geojson?metric=${metricParam}&include_lab=${includeLab}&download=true`,
-      surface: `/api/data/mission/${mission}/surface?metric=${metricParam}&size=${idwSize}&power=${idwPower}&include_lab=${includeLab}&download=true`,
+      geojson: `/api/data/mission/${mission}/geojson?metric=${metricParam}&download=true`,
+      surface: `/api/data/mission/${mission}/surface?metric=${metricParam}&size=${idwSize}&power=${idwPower}&download=true`,
     }
-  }, [idwPower, idwSize, metric, selectedMission, includeLab])
+  }, [idwPower, idwSize, metric, selectedMission])
 
   useEffect(() => { missionPlanEnabledRef.current = missionPlanEnabled }, [missionPlanEnabled])
   useEffect(() => { draftSampleEnabledRef.current = draftSampleEnabled }, [draftSampleEnabled])
@@ -547,17 +539,6 @@ export default function MapPage() {
       )
     }
 
-    if (surfacePayload?.water_area?.enabled && surfacePayload.water_area.polygon && surfacePayload.water_area.polygon.length >= 3) {
-      const wpts: Array<[number, number]> = surfacePayload.water_area.polygon.map((p: { lat: number; lng: number }) => [p.lat, p.lng])
-      L.polygon(wpts, {
-        color: '#16a34a',
-        fillColor: '#16a34a',
-        fillOpacity: 0.1,
-        weight: 1.5,
-        dashArray: '4, 4',
-      }).addTo(group)
-    }
-
     if (bounds.isValid()) {
       currentBoundsRef.current = bounds
       setHasCurrentBounds(true)
@@ -572,7 +553,7 @@ export default function MapPage() {
   }, [clearOverlays, mapConfig, metric])
 
   const loadLive = useCallback(async () => {
-    const res = await fetch(`/api/map/live?metric=${metric}&size=${idwSize}&power=${idwPower}&include_lab=${includeLab}`)
+    const res = await fetch(`/api/map/live?metric=${metric}&size=${idwSize}&power=${idwPower}`)
     const json = await res.json()
     const live = (json.data || {}) as LivePayload
     const liveSurface = live.surface || null
@@ -636,20 +617,20 @@ export default function MapPage() {
       const positionText = livePosition ? `${positionLabel} ${livePosition.lat.toFixed(6)}, ${livePosition.lng.toFixed(6)}` : '等待有效 GPS 船位'
       setStatusText(gateText ? `${positionText} · 走航门控: ${gateText}` : positionText)
     }
-  }, [idwPower, idwSize, metric, includeLab])
+  }, [idwPower, idwSize, metric])
 
   const loadHistory = useCallback(async () => {
     if (!selectedMission) return
     const [geoRes, surfaceRes] = await Promise.all([
-      fetch(`/api/data/mission/${selectedMission}/geojson?metric=${metric}&include_lab=${includeLab}`),
-      fetch(`/api/data/mission/${selectedMission}/surface?metric=${metric}&size=${idwSize}&power=${idwPower}&include_lab=${includeLab}`),
+      fetch(`/api/data/mission/${selectedMission}/geojson?metric=${metric}`),
+      fetch(`/api/data/mission/${selectedMission}/surface?metric=${metric}&size=${idwSize}&power=${idwPower}`),
     ])
     const geo = await geoRes.json()
     const surfaceJson = await surfaceRes.json()
     setGeojson(geo.data)
     setSurface(surfaceJson.data)
     setStatusText(surfaceJson.data?.valid ? '历史污染面已生成' : surfaceJson.data?.reason || '历史任务已加载')
-  }, [idwPower, idwSize, metric, selectedMission, includeLab])
+  }, [idwPower, idwSize, metric, selectedMission])
 
   const removeDraftWaypoint = useCallback((index: number) => {
     setDraftWaypoints((current) => current.filter((_, itemIndex) => itemIndex !== index))
@@ -676,7 +657,8 @@ export default function MapPage() {
           mission_name: name,
           sample_timeout_s: sampleTimeoutS,
           waypoints: draftWaypoints.map((wp, index) => ({
-            ...wgs84Input(wp.gcj02),
+            input_crs: 'WGS84',
+            wgs84: { lat: wp.gcj02.lat, lng: wp.gcj02.lng },
             seq: index,
             sample: wp.sample,
           })),
@@ -868,10 +850,6 @@ export default function MapPage() {
               </Button>
             ))}
           </div>
-          <label className="flex items-center gap-2 text-sm bg-background border px-3 h-9 rounded-md select-none cursor-pointer">
-            <input type="checkbox" checked={includeLab} onChange={(e) => setIncludeLab(e.target.checked)} />
-            <span>包含实验室数据</span>
-          </label>
           <select className="h-9 rounded-md border border-input bg-background px-3 text-sm" value={metric} onChange={(e) => setMetric(e.target.value as MetricMode)}>
             {Object.entries(metricLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select>

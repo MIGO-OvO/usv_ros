@@ -73,7 +73,6 @@
     <arg name="enable_web" default="true" />
     <arg name="enable_mavlink_trigger" default="true" />
     <arg name="enable_mavlink_bridge" default="true" />
-    <arg name="enable_lab_sim" default="true" />
     <arg name="enable_system_health" default="true" />
 
     <!-- ==================== Load Parameters ==================== -->
@@ -121,10 +120,6 @@
         <param name="web_ui" value="$(arg web_ui)" />
         <param name="data_dir" value="$(arg data_dir)" />
     </node>
-
-    <!-- ==================== Laboratory Simulation ==================== -->
-    <node name="lab_sim_node" pkg="usv_ros" type="lab_sim_node.py"
-          output="screen" if="$(arg enable_lab_sim)" />
 
     <!-- ==================== System Health Monitor ==================== -->
     <node name="system_health_node" pkg="usv_ros" type="system_health_node.py"

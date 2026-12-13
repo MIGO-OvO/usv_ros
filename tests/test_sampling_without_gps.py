@@ -32,7 +32,7 @@ class SamplingWithoutGPSTests(unittest.TestCase):
     def test_all_real_entries_start_with_missing_lost_and_stale_gps(self):
         positions = (None, dict(gps_position(), fix_status=-1), gps_position(age=3))
         for position in positions:
-            for entry in ('manual', 'fcu', 'waypoint', 'survey', 'lab_real'):
+            for entry in ('manual', 'fcu', 'waypoint', 'survey'):
                 with self.subTest(position=position, entry=entry):
                     node = self.make_node(position)
                     if entry == 'manual':
@@ -43,11 +43,9 @@ class SamplingWithoutGPSTests(unittest.TestCase):
                         self.assertTrue(node._do_fcu_sample(42))
                     elif entry == 'waypoint':
                         self.assertTrue(node._start_sampling_sequence(7))
-                    elif entry == 'survey':
+                    else:
                         node._survey_active = True
                         self.assertEqual(node._start_survey_sample_once(node._load_config()), 'started')
-                    else:
-                        node._run_lab_sampling(7, 25, 110, {'data_source': 'real', 'allow_no_gps': False})
                     node._call_control_transaction.assert_called_once()
                     record = sample_record(node.current_sampling_context)
                     self.assertIsNone(record['latitude'])
@@ -55,7 +53,7 @@ class SamplingWithoutGPSTests(unittest.TestCase):
                     self.assertFalse(record['simulated'])
 
     def test_shared_binding_records_missing_gps_for_each_real_source(self):
-        for source in ('manual', 'web', 'fcu', 'waypoint', 'survey', 'lab_real'):
+        for source in ('manual', 'web', 'fcu', 'waypoint', 'survey'):
             with self.subTest(source=source):
                 context = bind_context({'source': source}, None)
                 record = sample_record(context)

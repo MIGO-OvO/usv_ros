@@ -39,7 +39,6 @@ ROS Noetic / usv_ros -> ESP32 detector (stepper pumps / injection / angles / ADS
 | `/link_recovery_node` | `scripts/link_recovery_node.py` | Watches MAVROS disconnects and requests `/mavros` restarts with backoff |
 | `/pump_control_node` | `scripts/pump_control_node.py` | Serial handshake, pumps, preflight, automation, injection pump, ADS sampling |
 | `/web_config_server` | `scripts/web_config_server.py` | Static frontend, REST API, Socket.IO, config storage, and mission archiving |
-| `/lab_sim_node` | `scripts/lab_sim_node.py` | Lab simulation (virtual pose, waypoint arrival, droplet events) |
 | `/system_health_node` | `scripts/system_health_node.py` | Aggregates Jetson, ROS node, and ESP32 health telemetry |
 | `/usv_mavlink_bridge` | `scripts/usv_mavlink_router_bridge.py` | Router TCP bridge for telemetry, commands, ACKs, GNSS diagnostics, extensions |
 | `/mavlink_trigger_node` | `scripts/mavlink_trigger_node.py` | Command parsing, mission state machine, waypoint sampling, survey scheduling |
@@ -82,11 +81,10 @@ Technical reference docs are split by domain under `docs/` (Chinese primary refe
 | Config and safety | [docs/current/sampling-and-safety.md](docs/current/sampling-and-safety.md) | Config layers, launch args, preflight and homing, watchdog, stop verification, phased PID timeouts, spectrometer recovery, no-GPS policy, terminal reasons |
 | MAVLink and links | [docs/current/mavlink-and-links.md](docs/current/mavlink-and-links.md) | Commands `31010..31019`, waypoint `31021`, 26 telemetry fields, radio access `31020`, MAVROS/router recovery, GNSS field diagnostics |
 | Interfaces and serial | [docs/current/interfaces.md](docs/current/interfaces.md) | ROS topics/services, Web REST API and auth, Socket.IO, monitor layout, ESP32 detector serial protocol |
-| Data and lab sim | [docs/current/data-and-lab-sim.md](docs/current/data-and-lab-sim.md) | Runtime paths, archiving and naming, high-rate raw CSVs, pollutant exports, lab mode, Coordinate Schema v2, surfaces and figure export |
+| Data and exports | [docs/current/data-and-lab-sim.md](docs/current/data-and-lab-sim.md) | Runtime paths, archiving and naming, high-rate raw CSVs, pollutant exports, and map endpoints |
 | Verification and troubleshooting | [docs/current/verification.md](docs/current/verification.md) | Offline syntax and module test suites, frontend checks, runtime baseline criteria, troubleshooting matrix |
 | Field test manual | [TESTING.md](TESTING.md) | Bench and vessel end-to-end validation procedures |
 | Frontend guide | [frontend/README.md](frontend/README.md) | React/Vite entry points and build steps |
-| Architecture decisions | [docs/current/adr/](docs/current/adr/0001-lab-virtual-waypoint-reached.md) | Architecture Decision Records (ADRs) |
 
 ## Repository layout
 

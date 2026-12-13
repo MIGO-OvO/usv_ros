@@ -3,8 +3,6 @@ import { resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
 const mapSource = readFileSync(resolve(root, 'src/pages/Map.tsx'), 'utf8')
-const labSource = readFileSync(resolve(root, 'src/pages/Lab.tsx'), 'utf8')
-const labTypesSource = readFileSync(resolve(root, 'src/lib/lab-types.ts'), 'utf8')
 const settingsSource = readFileSync(resolve(root, 'src/pages/Settings.tsx'), 'utf8')
 const mapTilesPath = resolve(root, 'src/lib/map-tiles.ts')
 if (!existsSync(mapTilesPath)) {
@@ -40,8 +38,8 @@ const requiredMapTokens = [
 ]
 
 const requiredMapTileTokens = [
-  'MAP_TILE_NATIVE_MAX_ZOOM = 18',
-  'MAP_TILE_DISPLAY_MAX_ZOOM = 22',
+  'MAP_TILE_NATIVE_MAX_ZOOM = 22',
+  'MAP_TILE_DISPLAY_MAX_ZOOM = 24',
   'maxNativeZoom: nativeMaxZoom',
   'maxZoom: Math.max(nativeMaxZoom, MAP_TILE_DISPLAY_MAX_ZOOM)',
 ]
@@ -52,26 +50,10 @@ const forbiddenMapTokens = [
   '离线模式',
 ]
 
-const requiredLabPageTokens = [
-  'fitLabBounds',
-  'lab-map-workspace',
-  '适配范围',
-]
-
-const requiredLabTypesTokens = [
-  '110.412778',
-  '25.314167',
-]
-
-const forbiddenLabTokens = [
-  'max-w-7xl',
-  'h-[360px]',
-]
-
 const requiredSettingsTokens = [
   'mapping_profile',
   'survey_min_distance_m',
-  'survey_require_valid_spectrometer',
+  'survey_continuous_mode',
   'saveMappingProfile',
   '走航门控配置',
 ]
@@ -91,24 +73,6 @@ for (const token of forbiddenMapTokens) {
 for (const token of requiredMapTileTokens) {
   if (!mapTilesSource.includes(token)) {
     throw new Error(`Map tile smoke failed: missing ${token}`)
-  }
-}
-
-for (const token of requiredLabPageTokens) {
-  if (!labSource.includes(token)) {
-    throw new Error(`Lab smoke failed: missing ${token}`)
-  }
-}
-
-for (const token of requiredLabTypesTokens) {
-  if (!labTypesSource.includes(token)) {
-    throw new Error(`Lab smoke failed: missing ${token}`)
-  }
-}
-
-for (const token of forbiddenLabTokens) {
-  if (labSource.includes(token)) {
-    throw new Error(`Lab smoke failed: forbidden ${token}`)
   }
 }
 

@@ -1,4 +1,4 @@
-"""Real sampling may never use lab/disabled-ADS as a measurement bypass."""
+"""Real sampling may never use disabled-ADS as a measurement bypass."""
 import time
 import unittest
 from unittest.mock import patch
@@ -14,16 +14,12 @@ class RealMeasurementAdmissionTests(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
         self.node = self.fixture.node
 
-    def test_lab_and_disabled_spectrometer_rejected_before_preflight_motion(self):
-        for lab in (False, True):
-            with self.subTest(lab=lab):
-                self.node.lab_mode_enabled = lab
-                self.node.spectro_config['enabled'] = False
-                self.assertFalse(self.fixture.start()[0])
-                self.assertEqual(self.fixture.commands, [])
+    def test_disabled_spectrometer_rejected_before_preflight_motion(self):
+        self.node.spectro_config['enabled'] = False
+        self.assertFalse(self.fixture.start()[0])
+        self.assertEqual(self.fixture.commands, [])
 
     def test_disabled_or_idle_cannot_satisfy_sample_wait(self):
-        self.node.lab_mode_enabled = True
         self.node.spectro_config['enabled'] = False
         self.assertFalse(self.node._wait_for_new_spectro_sample(None))
         self.node.spectro_config['enabled'] = True

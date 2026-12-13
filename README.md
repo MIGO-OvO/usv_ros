@@ -39,7 +39,6 @@ ROS Noetic / usv_ros -> ESP32 检测装置 (步进泵 / 进样泵 / 角度 / ADS
 | `/link_recovery_node` | `scripts/link_recovery_node.py` | 监测 MAVROS 断连并按退避策略请求重启 `/mavros` |
 | `/pump_control_node` | `scripts/pump_control_node.py` | 串口握手、泵控、Preflight、自动化、进样泵与 ADS 分光 |
 | `/web_config_server` | `scripts/web_config_server.py` | 前端托管、REST API、Socket.IO、配置与任务归档 |
-| `/lab_sim_node` | `scripts/lab_sim_node.py` | 实验仿真（虚拟船位、航点到达与液滴事件） |
 | `/system_health_node` | `scripts/system_health_node.py` | Jetson、ROS 节点与 ESP32 健康聚合 |
 | `/usv_mavlink_bridge` | `scripts/usv_mavlink_router_bridge.py` | router TCP 桥接：遥测、命令、ACK、GNSS 诊断与扩展协议 |
 | `/mavlink_trigger_node` | `scripts/mavlink_trigger_node.py` | 采样指令解析、任务状态机、航点采样与走航调度 |
@@ -82,11 +81,10 @@ Web 控制台默认端口为 `5000`（局域网 `http://<Jetson-IP>:5000`、热�
 | 配置与安全 | [docs/current/sampling-and-safety.md](docs/current/sampling-and-safety.md) | 三层配置、Launch 参数、Preflight 与回零、看门狗、停机确认、PID 超时、分光恢复、无 GPS 策略、终态契约 |
 | 飞控与链路 | [docs/current/mavlink-and-links.md](docs/current/mavlink-and-links.md) | 手动命令 `31010..31019`、航点 `31021`、26 字段遥测、数传访问 `31020`、MAVROS 恢复、GNSS 现场诊断 |
 | 接口与协议 | [docs/current/interfaces.md](docs/current/interfaces.md) | ROS Topics/Services、Web REST API 与鉴权、Socket.IO、监控页布局、ESP32 检测装置串口协议 |
-| 数据与仿真 | [docs/current/data-and-lab-sim.md](docs/current/data-and-lab-sim.md) | 运行时路径、采样归档与命名、高频分光 CSV、污染物导出、Lab 仿真、坐标 Schema v2 与科研出图 |
+| 数据与导出 | [docs/current/data-and-lab-sim.md](docs/current/data-and-lab-sim.md) | 运行时路径、采样归档与命名、高频分光 CSV、污染物导出与地图接口 |
 | 测试与排障 | [docs/current/verification.md](docs/current/verification.md) | 离线语法与分模块回归命令、前端回归、运行时基线检查、故障排查速查 |
 | 现场验收手册 | [TESTING.md](TESTING.md) | 台架与实船全链路测试步骤 |
 | 前端开发 | [frontend/README.md](frontend/README.md) | React/Vite 目录入口与构建说明 |
-| 架构决策 | [docs/current/adr/](docs/current/adr/0001-lab-virtual-waypoint-reached.md) | 关键设计决策记录（ADR） |
 
 ## 目录结构
 

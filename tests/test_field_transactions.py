@@ -663,7 +663,6 @@ class FieldTransactionTests(unittest.TestCase):
     def test_real_engine_terminal_loop_is_clamped_only_in_telemetry(self):
         for count in (1, 5):
             with self.subTest(count=count):
-                self.node.lab_mode_enabled = True
                 prepare_measurement(self.node)
                 self.node.pid_mode = False
                 self.node.send_command = Mock(return_value=True)

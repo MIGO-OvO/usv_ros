@@ -8,7 +8,7 @@
 
 ```bash
 cd ~/usv_ws/src/usv_ros
-python3 -m py_compile scripts/*.py scripts/lib/*.py scripts/lib/lab_sim/*.py scripts/lib/sample_recording/*.py
+python3 -m py_compile scripts/*.py scripts/lib/*.py scripts/lib/sample_recording/*.py
 python3 -B tests/run_non_map_tests.py
 python3 -m unittest discover -s tests -p "test_*.py"
 ```
@@ -28,7 +28,7 @@ python3 -m unittest discover -s tests -p "test_*.py"
 | GPS / GNSS 诊断 | `python -B -m unittest discover -s tests -p 'test_gps_diagnostics.py'`（本地 UI 合成服务：`python tests/gps_diagnostics_fixture_server.py`，仅监听 `127.0.0.1:5087`） |
 | 污染物地图 mock 流程 | `python3 scripts/verify_pollution_workflow.py --mock --evidence .omo/evidence/pollution-workflow-verify.json` |
 
-说明：`test_bridge_qml_event_chain.py` 需在真实 `pymavlink` 环境下单独运行；`surface` 与 `figure_export` 测试依赖 `numpy` 和 `matplotlib`。
+说明：`test_bridge_qml_event_chain.py` 需在真实 `pymavlink` 环境下单独运行；图面测试依赖 Playwright/Chromium 与 `numpy`。
 
 ### 前端构建与回归
 
@@ -37,7 +37,6 @@ cd ~/usv_ws/src/usv_ros/frontend
 npm run lint
 npm run build
 npm run test:automation-controls
-npm run test:lab-coordinates
 node --test scripts/test-data-loading.mjs scripts/test-spectrometer-diagnostics.mjs
 node --test scripts/test-monitor-gps.ts scripts/test-time-series.ts scripts/test-automation-controls.ts
 ```

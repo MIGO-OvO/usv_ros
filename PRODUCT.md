@@ -8,11 +8,11 @@ web
 
 ## Users
 
-船载系统开发者、现场调试人员和比赛/实验操作员在 Jetson Web 控制台中使用该产品。他们通常处在船端联调、岸边测试或实验室复现环境，需要快速判断 ROS、MAVLink、检测装置和水质采样流程是否可靠运行。
+船载系统开发者、现场调试人员与操作员在 Jetson Web 控制台中使用该产品。他们通常处在船端联调或岸边测试环境，需要快速判断 ROS、MAVLink、检测装置和水质采样流程是否可靠运行。
 
 ## Product Purpose
 
-`usv_ros` Web 控制台是水质监测无人船的船载任务工具，用于实时监控传感器与链路状态、控制检测装置、配置自动化采样、查看任务数据、规划 Web 侧实验航线和诊断现场问题。成功的界面应让用户在有限屏幕、有限网络和高压力调试场景下快速定位状态、执行命令并确认结果。
+`usv_ros` Web 控制台是水质监测无人船的船载任务工具，用于实时监控传感器与链路状态、控制检测装置、配置自动化采样、查看任务数据、规划 Web 侧航线和诊断现场问题。成功的界面应让用户在有限屏幕、有限网络和高压力调试场景下快速定位状态、执行命令并确认结果。
 
 ## Positioning
 
@@ -20,7 +20,7 @@ web
 
 ## Operating Context
 
-目标运行环境为 Jetson Nano、Ubuntu 20.04 和 ROS Noetic。操作员通过局域网、船载热点或本机浏览器访问 Web 控制台，在有限网络和高压力调试条件下完成实时监控、手动控制、自动化采样、航点采样配置、任务数据查看、污染物地图与实验航线操作。
+目标运行环境为 Jetson Nano、Ubuntu 20.04 和 ROS Noetic。操作员通过局域网、船载热点或本机浏览器访问 Web 控制台，在有限网络和高压力调试条件下完成实时监控、手动控制、自动化采样、航点采样配置、任务数据查看与污染物地图操作。
 
 ## Capabilities and Constraints
 
@@ -37,7 +37,7 @@ web
 ## Evidence on Hand
 
 - `README.md`：船载部署、ROS 接口、Web API、任务与数据工作流说明。
-- `frontend/src/App.tsx` 与 `frontend/src/pages/`：监控、自动化、手动控制、数据、地图、实验航线和设置等已实现页面。
+- `frontend/src/App.tsx` 与 `frontend/src/pages/`：监控、自动化、手动控制、数据、地图和设置等已实现页面。
 - `scripts/web_config_server.py`：Flask、Socket.IO、配置、任务记录与数据 API 的实现。
 - `launch/usv_bringup.launch` 与 `scripts/`：ROS 主链路、检测装置控制、系统健康和 MAVLink bridge 实现。
 

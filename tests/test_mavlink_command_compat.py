@@ -483,21 +483,16 @@ class MavlinkCommandCompatibilityTests(unittest.TestCase):
         payload = json.loads(node.steps_pub.messages[-1].data)
         self.assertEqual(payload["loop_count"], 5)
 
-    def test_manual_sample_lab_mode_disables_pid_wait_and_marks_position_source(self):
-        module = _load_script("mavlink_trigger_node_manual_lab_mode_test", "scripts/mavlink_trigger_node.py")
+    def test_manual_sample_uses_real_position_source_and_configured_pid(self):
+        module = _load_script("mavlink_trigger_node_manual_real_mode_test", "scripts/mavlink_trigger_node.py")
         node = module.MAVLinkTriggerNode.__new__(module.MAVLinkTriggerNode)
         node.is_sampling = False
         node.current_waypoint = 0
         node.steps_pub = RecordingPublisher()
         node.status_pub = RecordingPublisher()
         node._load_config = lambda: {
-            "sampling_sequence": {"steps": [{"name": "lab sample"}], "loop_count": 1},
+            "sampling_sequence": {"steps": [{"name": "sample step"}], "loop_count": 1},
             "pump_settings": {"pid_mode": True, "pid_precision": 0.1},
-            "lab_mode": {
-                "enabled": True,
-                "bypass_pid_wait": True,
-                "position_source": "lab_sim",
-            },
         }
         node._get_default_config = lambda: {"sampling_sequence": {"steps": [], "loop_count": 1}}
         node._set_mission_state = lambda state, context=None: None
@@ -508,10 +503,9 @@ class MavlinkCommandCompatibilityTests(unittest.TestCase):
 
         self.assertTrue(accepted)
         payload = json.loads(node.steps_pub.messages[-1].data)
-        self.assertFalse(payload["pid_mode"])
-        self.assertTrue(payload["lab_mode"])
-        self.assertEqual(payload["position_source"], "lab_sim")
-        self.assertTrue(payload["lab_options"]["bypass_pid_wait"])
+        self.assertTrue(payload["pid_mode"])
+        self.assertNotIn("lab_mode", payload)
+        self.assertEqual(payload["position_source"], "real")
 
     def test_manual_sample_completion_returns_idle_without_auto_resume(self):
         module = _load_script("mavlink_trigger_node_manual_completion_idle_test", "scripts/mavlink_trigger_node.py")
@@ -1321,13 +1315,13 @@ class MavlinkCommandCompatibilityTests(unittest.TestCase):
         self.assertEqual(node.current_sampling_context["retry_count"], 0)
         self.assertEqual(calls, [(7, 0, "HOLD")])
 
-    def test_bridge_publishes_usv_lab_when_protocol_fresh_and_ros_radio_allows_lab_config(self):
-        bridge_mod = _load_script("bridge_usv_lab_test", "scripts/usv_mavlink_router_bridge.py")
+    def test_bridge_publishes_26_fields_without_usv_lab_and_ros_radio_blocks_lab_routes(self):
+        bridge_mod = _load_script("bridge_no_usv_lab_test", "scripts/usv_mavlink_router_bridge.py")
         from types import SimpleNamespace
         from scripts.lib import ros_radio
 
-        self.assertTrue(ros_radio.allowed("GET", "/api/lab/config"))
-        self.assertTrue(ros_radio.allowed("POST", "/api/lab/config"))
+        self.assertFalse(ros_radio.allowed("GET", "/api/lab/config"))
+        self.assertFalse(ros_radio.allowed("POST", "/api/lab/config"))
 
         bridge = bridge_mod.USVMavlinkRouterBridge.__new__(bridge_mod.USVMavlinkRouterBridge)
         bridge._lock = threading.Lock()
@@ -1335,7 +1329,6 @@ class MavlinkCommandCompatibilityTests(unittest.TestCase):
         bridge._pkt_count = 0
         bridge._protocol_at = None
         bridge._protocol_version = 0
-        bridge._lab_mode = 0.0
         bridge._ads_state = 0.0
         bridge._diag_tx_total = 0
         bridge._diag_tx_named = 0
@@ -1352,7 +1345,6 @@ class MavlinkCommandCompatibilityTests(unittest.TestCase):
             "executor": "0123456789abcdef0123456789abcdef",
             "tcp_session": 7,
             "source_monotonic": time.monotonic(),
-            "lab_mode": 2,
         })
         bridge._protocol_cb(msg)
         bridge._send_payload(
@@ -1362,7 +1354,62 @@ class MavlinkCommandCompatibilityTests(unittest.TestCase):
             baseline_set=0.0, reference_voltage=0.0, baseline_voltage=0.0,
             spectrometer_valid=0.0,
         )
-        self.assertAlmostEqual(dict(mav.named_values)["USV_LAB"], 2.0)
+        names = dict(mav.named_values)
+        self.assertNotIn("USV_LAB", names)
+        self.assertIn("USV_PROTO", names)
+
+    def test_mavlink_31015_runs_real_preflight_even_without_gps(self):
+        module = _load_script("mavlink_trigger_node_31015_no_gps_preflight_test", "scripts/mavlink_trigger_node.py")
+        node = module.MAVLinkTriggerNode()
+        node._latest_global_position = None
+        node._load_config = lambda: {
+            "sampling_sequence": {"steps": [{"name": "step1", "interval": 0}], "loop_count": 1},
+            "pump_settings": {"pid_mode": True, "pid_precision": 0.1},
+            "survey_sampling": {"survey_continuous_mode": True},
+        }
+        captured_payloads = []
+
+        def fake_prepare(steps_data, source=None):
+            captured_payloads.append((steps_data, source))
+            node._prepared_automation_payload = dict(steps_data, source=source)
+
+        node._prepare_automation_steps = fake_prepare
+        node._start_prepared_automation = lambda: True
+
+        started_threads = []
+
+        class ImmediateThread:
+            def __init__(self, target, args=(), kwargs=None, daemon=None):
+                self.target = target
+                self.args = args
+                self.kwargs = kwargs or {}
+
+            def start(self):
+                started_threads.append(self)
+
+        original_thread = module.threading.Thread
+        module.threading.Thread = ImmediateThread
+        try:
+            accepted = node.handle_mavlink_command(31015, 0.0, 0.0)
+            self.assertTrue(accepted)
+            orig_sleep = module.rospy.sleep
+            orig_shutdown = module.rospy.is_shutdown
+            module.rospy.is_shutdown = lambda: False
+            module.rospy.sleep = lambda _dt: setattr(node, "_survey_active", False)
+            try:
+                started_threads[0].target(*started_threads[0].args)
+            finally:
+                module.rospy.sleep = orig_sleep
+                module.rospy.is_shutdown = orig_shutdown
+        finally:
+            module.threading.Thread = original_thread
+
+        self.assertEqual(len(captured_payloads), 1)
+        payload, source = captured_payloads[0]
+        self.assertEqual(source, "survey")
+        self.assertEqual(payload["loop_count"], 0)
+        self.assertTrue(payload["spectrometer_autostart"])
+        self.assertFalse(payload["injection_pump_policy"]["stop_on_finish"])
 
 
 if __name__ == "__main__":

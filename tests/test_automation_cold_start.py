@@ -22,8 +22,7 @@ class AutomationColdStartTests(unittest.TestCase):
         self.assertFalse(self.node._send_automation_step(self.step))
         self.node.send_command.assert_not_called()
 
-    def test_configured_lab_cold_start_cannot_report_real_completion(self):
-        self.node.lab_mode_enabled = True
+    def test_configured_cold_start_cannot_report_real_completion(self):
         self.node.spectro_state = 'configured'
         self.node.pid_mode = False
         self.node.automation_engine.set_steps([self.step])
@@ -51,7 +50,6 @@ class AutomationColdStartTests(unittest.TestCase):
         self.assertFalse(any(s['status'] == 'finished' for s in statuses))
 
     def test_real_mode_without_acquisition_still_rejects_sample_wait(self):
-        self.node.lab_mode_enabled = False
         self.node.spectro_state = 'configured'
         self.assertFalse(self.node._wait_for_new_spectro_sample(None))
 

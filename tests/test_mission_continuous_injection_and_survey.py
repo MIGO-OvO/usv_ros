@@ -1056,14 +1056,6 @@ class UnderwayPrerollTrackAndArchiveTests(unittest.TestCase):
                 self.assertEqual(len(server.live_track_points), live_before)
                 pts = list(server.sample_storage.iter_track_points(mid))
                 self.assertTrue(any(p.get('valid') is False and p.get('position_source') == 'gps_lost' for p in pts))
-
-                # M-99-06: lab_real ignores _lab_sim_status_cb position overwrite.
-                pos_before = dict(server.current_position)
-                with patch.object(server, '_current_lab_config', return_value={'enabled': True, 'position_source': 'real'}):
-                    server._lab_sim_status_cb(_ros_str(json.dumps({
-                        'running': True, 'lat': 10.0, 'lng': 20.0, 'timestamp': time.time(),
-                    })))
-                self.assertEqual(server.current_position['wgs84']['lat'], pos_before['wgs84']['lat'])
                 server._trigger_status_cb(_ros_str('sampling_stopped'))
 
                 # B-99-08: _iter_mission_track_csv_chunks falls back to mission['track_points'] when jsonl absent.

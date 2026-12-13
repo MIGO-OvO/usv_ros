@@ -51,7 +51,7 @@ class SampleGPSBindingTests(unittest.TestCase):
         return type('Message', (), {'data': json.dumps(payload)})()
 
     def test_stale_gps_starts_every_real_entry_without_coordinates(self):
-        for entry in ('manual', 'fcu', 'lab_real', 'survey'):
+        for entry in ('manual', 'fcu', 'survey'):
             with self.subTest(entry=entry):
                 node = self.make_node()
                 node._latest_global_position = gps_position(age=2.1)
@@ -59,8 +59,6 @@ class SampleGPSBindingTests(unittest.TestCase):
                     self.assertTrue(node._do_manual_sample())
                 elif entry == 'fcu':
                     self.assertTrue(node._do_fcu_sample(42))
-                elif entry == 'lab_real':
-                    node._run_lab_sampling(1, 20, 100, {'data_source': 'real'})
                 else:
                     node._survey_active = True
                     self.assertEqual(node._start_survey_sample_once(node._load_config()), 'started')
@@ -108,24 +106,15 @@ class SampleGPSBindingTests(unittest.TestCase):
         self.assertNotEqual(first['record_id'], second['record_id'])
         self.assertEqual(second['gps_snapshot']['lat'], 31.0)
 
-    def test_real_and_lab_emit_same_record_keys_and_preserve_legacy_id(self):
+    def test_real_emits_expected_record_keys_and_preserves_legacy_id(self):
         self.assertTrue(self.node._do_fcu_sample(42))
         self.node._handle_completion(True, 'finished')
         real = json.loads(self.node.sample_record_pub.messages[-1].data)
         result = json.loads(self.node.sampling_result_pub.messages[-1].data)
         self.assertEqual(result['sample_id'], 42)
         self.assertEqual(result['sample_record']['sample_id'], real['sample_id'])
-        # This fake ROS String supports no positional argument; use the lab stub.
-        lab_module = __import__('test_lab_sim_sampling_state')._load_script('gps_lab', 'scripts/mavlink_trigger_node.py')
-        lab = lab_module.MAVLinkTriggerNode()
-        lab._run_lab_sampling(3, 25.0, 110.0, {'data_source': 'simulated', 'sim': {'sample_dwell_s': 0}})
-        simulated = json.loads(lab.sample_record_pub.messages[-1].data)
-        self.assertEqual(set(real), set(simulated))
-        self.assertTrue(simulated['simulated'])
-        self.assertEqual(simulated['position_source'], 'lab_sim')
-        self.assertEqual(simulated['latitude'], 25.0)
-        self.assertIsNone(simulated['gps_timestamp'])
         self.assertFalse(real['simulated'])
+        self.assertEqual(real['position_source'], 'gps')
 
     def test_storage_closing_fix_does_not_replace_start_and_ids_do_not_collide(self):
         context = {'source': 'fcu', 'sample_id': 42, 'mavlink_sample_id': 42, 'waypoint_seq': 3}
@@ -183,11 +172,6 @@ class SampleGPSBindingTests(unittest.TestCase):
         p['gps_timestamp'] = time.time() + 30.0
         p['header_clock_offset_s'] = -30.0
         self.assertTrue(freeze_position(p)['position_age_s'] >= 0.0)
-
-    def test_lab_real_uses_hardware_fix_not_virtual_waypoint(self):
-        self.node._run_lab_sampling(7, 20, 100, {'data_source': 'real'})
-        self.assertEqual(self.node.current_sampling_context['gps_snapshot']['lat'], 30)
-        self.assertFalse(self.node.current_sampling_context['simulated'])
 
     def test_waypoint_starts_after_hold_without_expired_coordinates(self):
         self.node._get_waypoint_sampling_config = lambda *args: {
