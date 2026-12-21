@@ -107,12 +107,35 @@ interface SurveyGateStatus {
 }
 
 interface SurveyStatus {
+  drain_phase?: string | null
+  flush_remaining_s?: number | null
   mission_status?: string
   surveying?: boolean
   trigger_status?: { status?: string; received_at?: string | null }
   last_gate?: SurveyGateStatus | null
   last_sample_done_at?: string | null
   mapping_profile?: MappingProfileConfig
+}
+
+function SurveyDrain({ status }: { status: SurveyStatus }) {
+  const [elapsed, setElapsed] = useState(0)
+  useEffect(() => {
+    setElapsed(0)
+    const start = performance.now()
+    const timer = window.setInterval(() => setElapsed((performance.now() - start) / 1000), 500)
+    return () => window.clearInterval(timer)
+  }, [status])
+  const waiting = status.drain_phase === 'draining_loop'
+  const seconds = status.flush_remaining_s
+  const left = seconds == null || elapsed > 5 ? null : Math.ceil(seconds - (waiting ? 0 : elapsed))
+  return (
+    <div role="status" className="rounded-md bg-muted px-3 py-2 font-medium tabular-nums">
+      {waiting ? '正在完成当前循环' : '油相推送中'}
+      {left == null ? ' · 等待更新' : waiting
+        ? left > 0 && ` · 随后推送 ${left} 秒`
+        : left > 0 ? ` · 剩余 ${left} 秒` : ' · 等待停泵确认'}
+    </div>
+  )
 }
 
 interface MapMeta {
@@ -1030,6 +1053,7 @@ export default function MapPage() {
               <CardTitle className="text-base flex items-center gap-2"><Activity className="w-4 h-4" />走航门控</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3 text-sm">
+              {mode === 'live' && surveyStatus?.drain_phase && <SurveyDrain status={surveyStatus} />}
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <div className="text-xs text-muted-foreground">任务状态</div>

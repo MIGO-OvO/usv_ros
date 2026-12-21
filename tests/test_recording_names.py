@@ -93,6 +93,46 @@ class RecordingNameApiTests(unittest.TestCase):
             self.assertEqual(zipped.read(stacked), task.get_data())
             self.assertEqual(zipped.read(single), raw.get_data())
 
+    def test_underway_export_preserves_start_and_timestamped_fixes_including_gps_loss(self):
+        manager, storage = self.server.data_manager, self.server.sample_storage
+        manager.start_mission('走航')
+        mission = manager.current_mission_data
+        mid = mission['mission_id']
+        window = storage.start_window(mission, {
+            'mode': 'survey', 'source': 'survey', 'attempt_id': 'a1', 'record_id': 's1',
+            'gps_snapshot': {'lat': 25.0, 'lng': 110.0, 'position_source': 'gps'},
+        })
+        for stamp, lat in [(90000, 29.0), (100000, 30.0), (102000, 30.002), (103000, None)]:
+            storage.append_track_point(mid, {
+                'received_at_ms': stamp, 'wgs84_lat': lat, 'wgs84_lng': 120.0 if lat else None,
+                'valid': lat is not None, 'preroll': stamp < 100000,
+                'position_source': 'gps' if lat else 'gps_lost',
+            })
+        for idx, stamp in enumerate([100000, 101000, 102000, 103000, 106000]):
+            storage.append_raw_frame(window, {'received_at_ms': stamp, 'absorbance': 0.1 * idx,
+                                             'loop_index': idx + 1, 'valid': True})
+        window['outcome'] = 'succeeded'
+        storage.close_window(mission, window)
+        manager.stop_mission()
+        base = '/api/data/mission/' + mid
+        raw = self.client.get(base + '/raw.csv').data
+        rows = list(csv.DictReader(io.StringIO(raw.decode())))
+        self.assertEqual({row['mission_type'] for row in rows}, {'underway_survey'})
+        self.assertEqual({row['wgs84_lat'] for row in rows}, {'25.0'})
+        self.assertEqual([row['track_received_at_ms'] for row in rows], ['100000', '100000', '102000', '103000', ''])
+        self.assertEqual([row['track_wgs84_lat'] for row in rows], ['30.0', '30.0', '30.002', '', ''])
+        self.assertEqual(rows[3]['track_valid'], '0')
+        single = self.client.get(base + '/sample/s1/raw.csv').data
+        self.assertEqual(list(csv.DictReader(io.StringIO(single.decode()))), rows)
+        archive = self.client.get(base + '/archive')
+        self.addCleanup(archive.close)
+        with zipfile.ZipFile(io.BytesIO(archive.data)) as zipped:
+            self.assertEqual(zipped.read('mission_' + mid + '/raw.csv'), raw)
+            track = list(csv.DictReader(io.StringIO(zipped.read('mission_' + mid + '/track.csv').decode())))
+            self.assertEqual(len(track), 4)
+            self.assertEqual(track[0]['mission_id'], mid)
+            self.assertEqual(track[0]['preroll'], 'True')
+
     def test_prepared_tokens_are_immutable_float32_exact_and_persisted(self):
         def prepare(index):
             with self.server.app.test_client() as client:

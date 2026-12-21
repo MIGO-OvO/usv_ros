@@ -380,14 +380,14 @@ export default function Data() {
         <div className="flex flex-col items-start gap-2 sm:items-end">
           {selectedMission && (
             <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" onClick={() => exportMissionRawCsv(selectedMission.id)}>
-                <Download className="mr-2 h-4 w-4" />下载高频原始分光 CSV
+              <Button size="sm" onClick={() => exportMissionArchive(selectedMission.id)}>
+                <Archive className="mr-2 h-4 w-4" />下载高频分光与完整轨迹 ZIP
               </Button>
               <Button size="sm" variant="outline" onClick={() => exportMissionSummaryCsv(selectedMission.id)}>
                 <FileText className="mr-2 h-4 w-4" />下载任务摘要 CSV
               </Button>
-              <Button size="sm" variant="outline" onClick={() => exportMissionArchive(selectedMission.id)}>
-                <Archive className="mr-2 h-4 w-4" />完整任务 ZIP
+              <Button size="sm" variant="outline" onClick={() => exportMissionRawCsv(selectedMission.id)}>
+                <Download className="mr-2 h-4 w-4" />高频分光 CSV（含定位）
               </Button>
             </div>
           )}

@@ -307,6 +307,7 @@ class AutomationEngine(object):
             self._drain_flush_spec = copy.deepcopy(oil_flush_spec) if isinstance(oil_flush_spec, dict) else None
             if self._phase == "running":
                 self._phase = "draining_loop"
+                self._flush_remaining_s = (self._drain_flush_spec or {}).get("duration_s", 0.0)
         self.log("已请求优雅收尾：等待当前循环完整结束")
         self._update_status("draining_loop")
         return True

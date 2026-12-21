@@ -36,6 +36,10 @@ Web 服务统一归档网页、QGC 点采样和航点采样数据（采样期间
 
 ### 高频原始帧与常用导出命令
 
+走航分析优先下载“高频分光与完整轨迹 ZIP”，直接在分析软件中打开。`raw.csv` 和单窗口 CSV 的 `mission_type` 区分 `underway_survey`、`waypoint_sampling`、`manual` 与 `unknown`。`sample_source`、`waypoint_seq` 和 `attempt_id` 用于回查采样来源。
+
+`wgs84_lat/lng` 保留采样起点。`track_received_at_ms`、`track_wgs84_lat/lng` 取该帧接收前最近的定位，超过 2 秒留空。失锁时 `track_valid=0`，坐标留空。它们记录检测时的船位，进样位置由分析软件按两段流体延迟回推。ZIP 中的 `track.csv` 附带 `mission_id`，保留采样前的轨迹及两帧之间的定位变化。
+
 高频原始分光帧独立于前端摘要落盘，配置与运行上行频率均强制不低于 20 Hz。全任务与单窗口原始分光 CSV（含 ZIP 内的原始 CSV）均附带 `sample_id`、`mission_id`、`sample_name`、`sample_started_at`、`loop_index`（检测时刻微泵循环计数）、`received_at_ms`（按同一任务共享 `CLOCK_MONOTONIC` 基准锚定的跨帧单调整数毫秒，并在读取 `raw.csv` 时按单窗口重置单调状态）、`wgs84_lat`、`wgs84_lng`、`position_source`、`simulated` 和 `sample_outcome` 字段，缺失定位时经纬度留空。所有真实记录任务（不仅限于连续走航）均随全任务写入并可导出 `track.csv`（对应流式真相源 `raw/<mission_id>/gnss_track.jsonl`，导出使用与 `raw.csv` 同源单调整数 `received_at_ms`），保留任务开始前基于 `monotonic_ms` 的最多 10 分钟预缓存轨迹点（`preroll=true`）以及无效 fix / 诊断掉线边沿的 `valid=false`、`position_source="gps_lost"` 标记，供桌面谱图分析软件做流体延迟插值定位。
 
 ```bash

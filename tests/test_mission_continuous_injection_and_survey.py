@@ -1367,6 +1367,24 @@ class SurveyGracefulDrainTests(unittest.TestCase):
                 pump._preflight_thread.join(1.0)
         return ctx
 
+    def test_late_completion_and_loiter_fallback_do_not_override_new_owner_or_manual_mode(self):
+        _, _, _, trig, _, _, _, _ = self._build_real_engine_pair()
+        trig._survey_active = True
+        trig._survey_generation = 'new'
+        trig.set_mode_client = object()
+        calls = []
+        trig.mavros_state = SimpleNamespace(connected=True, armed=True, mode='AUTO')
+        def takeover(mode):
+            calls.append(mode)
+            trig.mavros_state.mode = 'MANUAL'
+            return False
+        trig.set_mode = takeover
+        self.assertFalse(trig._stop_survey_locked('mission_complete', expected_generation='old'))
+        self.assertTrue(trig._survey_active)
+        self.assertFalse(trig._request_survey_loiter('old'))
+        self.assertFalse(trig._request_survey_loiter('new'))
+        self.assertEqual(calls, ['LOITER'])
+
     def test_survey_stop_31016_drains_current_loop_switches_loiter_and_flushes_oil(self):
         pump_mod, pump, trig_mod, trig, sent, fake_serial, step_events, config = self._build_real_engine_pair()
         mode_requests = []
@@ -1422,6 +1440,15 @@ class SurveyGracefulDrainTests(unittest.TestCase):
 
     def test_mission_complete_from_hold_then_auto_drains_and_reuses_separation_rpm(self):
         pump_mod, pump, trig_mod, trig, sent, fake_serial, step_events, config = self._build_real_engine_pair()
+        mode_requests = []
+        trig.set_mode_client = object()
+        def switch(mode):
+            mode_requests.append(mode)
+            trig._state_cb(SimpleNamespace(connected=True, armed=True, mode=mode))
+            return True
+        trig.set_mode = switch
+        progress = []
+        trig._emit_request_event = lambda ctx, phase, *args, **data: progress.append(data) if phase == 'progress' else None
         config['mapping_profile']['survey_tail_flush_rpm'] = 0.0  # fallback to separation_rpm=5.0
 
         # Start survey in HOLD first (pre-AUTO preflight workflow), then enter AUTO
@@ -1486,6 +1513,8 @@ class SurveyGracefulDrainTests(unittest.TestCase):
 
         self.assertFalse(trig._survey_active)
         self.assertFalse(pump.inject_pump_enabled)
+        self.assertEqual(mode_requests, ['LOITER'])
+        self.assertTrue(any(e.get('drain_phase') == 'flushing_oil' and e.get('flush_remaining_s') == 1 for e in progress), progress)
         self.assertIn('AEFV5JG', sent)
         self.assertEqual(trig._sampling_results[-1]['outcome'], 'succeeded')
         self.assertEqual(trig._sampling_results[-1]['reason'], 'mission_complete')

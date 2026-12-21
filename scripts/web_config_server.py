@@ -2331,6 +2331,7 @@ class WebConfigServer(object):
         if expected and (not isinstance(context, dict) or context.get('attempt_id') != expected):
             return
         self.latest_automation_status = data
+        self._automation_received_at = time.monotonic()
         if 'running' in data or 'paused' in data:
             self.automation_paused = bool(data.get('paused', False))
             self.automation_running = bool(data.get('running', False)) and not self.automation_paused
@@ -3096,7 +3097,12 @@ class WebConfigServer(object):
 
     def _survey_status_snapshot(self):
         mission_upper = str(self.mission_status or "").upper()
+        automation = getattr(self, 'latest_automation_status', {}) or {}
+        draining = automation.get('draining') and automation.get('running') and self.automation_running
+        fresh = time.monotonic() - getattr(self, '_automation_received_at', 0) <= 4.0
         return {
+            "drain_phase": automation.get('drain_phase') if draining else None,
+            "flush_remaining_s": automation.get('flush_remaining_s') if draining and fresh else None,
             "mission_status": self.mission_status,
             "surveying": (
                 mission_upper.startswith("SURVEYING")
@@ -3349,6 +3355,9 @@ class WebConfigServer(object):
         sample_columns = [
             "mission_id", "sample_name", "sample_started_at", "wgs84_lat", "wgs84_lng",
             "position_source", "simulated", "sample_outcome",
+            "mission_type", "sample_source", "waypoint_seq", "attempt_id",
+            "track_received_at_ms", "track_wgs84_lat", "track_wgs84_lng", "track_valid",
+            "track_simulated", "track_preroll",
         ]
         if sample_id_first:
             return ["sample_id"] + columns + sample_columns
@@ -3381,7 +3390,7 @@ class WebConfigServer(object):
             "track_index", "received_at", "received_at_ms", "source_timestamp_ms",
             "wgs84_lat", "wgs84_lng", "gcj02_lat", "gcj02_lng", "alt", "speed_mps",
             "navsat_status", "gps_fix_type", "hdop", "position_source", "simulated",
-            "valid", "preroll",
+            "valid", "preroll", "mission_id",
         ]
 
     def _iter_mission_track_csv_chunks(self, data):
@@ -3435,6 +3444,7 @@ class WebConfigServer(object):
                 point.get("simulated"),
                 point.get("valid", True),
                 point.get("preroll", False),
+                mission_id,
             ])
             yield output.getvalue()
 
@@ -3451,14 +3461,33 @@ class WebConfigServer(object):
             mission_id, window.get("sample_name"), window.get("start_time") or window.get("timestamp_start"), lat, lng,
             source, bool(window.get("simulated")),
             window.get("outcome") or ("running" if window.get("state") == "open" else "unknown"),
+            {"survey": "underway_survey", "waypoint": "waypoint_sampling", "manual": "manual"}.get(
+                window.get("mode"), "unknown"),
+            window.get("source"), window.get("waypoint_seq"), window.get("attempt_id"),
         ]
+
+    def _iter_frame_positions(self, mission_id):
+        # Both streams use Jetson receive time. Keep the original fix timestamp for lag correction.
+        last_ms = None
+        for point in self.sample_storage.iter_track_points(mission_id):
+            stamp = coerce_received_at_ms(point.get("received_at_ms"), finite(point.get("received_at")), min_ms=last_ms)
+            if stamp is None:
+                continue
+            last_ms = stamp
+            lat, lng = finite(point.get("wgs84_lat")), finite(point.get("wgs84_lng"))
+            valid = (bool(point.get("valid", True)) and lat is not None and lng is not None
+                     and -90 <= lat <= 90 and -180 <= lng <= 180 and point.get("position_source") != "gps_lost")
+            yield [stamp, lat if valid else None, lng if valid else None, int(valid),
+                   int(bool(point.get("simulated"))), int(bool(point.get("preroll")))]
 
     def _iter_raw_csv_chunks(self, mission_id, windows, sample_id_first=False):
         output = io.StringIO()
         writer = csv.writer(output)
         writer.writerow(self._raw_csv_columns(sample_id_first))
         yield output.getvalue()
-        last_received_ms = None
+        positions = self._iter_frame_positions(mission_id)
+        next_fix = next(positions, None)
+        fix = None
         for window in windows:
             sample_id = safe_id(window.get("sample_id"), "sample")
             if sample_id != str(window.get("sample_id")):
@@ -3478,7 +3507,11 @@ class WebConfigServer(object):
                 output.truncate(0)
                 row = self._raw_csv_row(frame, index)
                 row = [sample_id] + row if sample_id_first else row + [sample_id]
-                writer.writerow(row + sample_values)
+                if received_at_ms is not None:
+                    while next_fix is not None and next_fix[0] <= received_at_ms:
+                        fix, next_fix = next_fix, next(positions, None)
+                fresh = fix and received_at_ms is not None and 0 <= received_at_ms - fix[0] <= 2000
+                writer.writerow(row + sample_values + (fix if fresh else [None] * 6))
                 yield output.getvalue()
 
     def _iter_mission_raw_csv_chunks(self, data):

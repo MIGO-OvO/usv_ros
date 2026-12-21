@@ -451,6 +451,7 @@ class MAVLinkTriggerNode(object):
     def _handle_auto_mission_complete(self):
         with self.state_lock:
             _, _, mode = self._mavros_state_snapshot()
+            generation = getattr(self, '_survey_generation', None)
             stop_survey = bool(
                 getattr(self, '_survey_active', False)
                 and (mode == 'AUTO' or getattr(self, '_survey_entered_auto', False))
@@ -458,17 +459,19 @@ class MAVLinkTriggerNode(object):
         with self._ensure_mission_injection_lock():
             self._auto_mission_completed = True
             self._mission_injection_epoch = getattr(self, '_mission_injection_epoch', 0) + 1
+            target_sid = getattr(self, '_mission_injection_session_id', None)
             need_stop = (getattr(self, '_mission_injection_source', None) == 'auto_mission'
                          and (bool(getattr(self, '_mission_injection_session_id', None))
                               or bool(getattr(self, '_mission_injection_in_flight', False))))
         if stop_survey or need_stop:
             def _finish_complete():
                 if stop_survey:
-                    self._stop_survey(reason='mission_complete')
+                    self._stop_survey_locked(reason='mission_complete', expected_generation=generation)
                 with self.state_lock:
                     draining = bool(getattr(self, '_survey_draining', False))
-                if need_stop and not draining:
-                    self._stop_mission_injection_session(reason='mission_complete', expected_source='auto_mission')
+                if need_stop and target_sid and not draining:
+                    self._stop_mission_injection_session(reason='mission_complete', expected_source='auto_mission',
+                                                         target_session_id=target_sid)
             threading.Thread(target=_finish_complete, daemon=True).start()
 
     def _sync_auto_mission_injection(self, connected, armed, mode, skip_stop=False):
@@ -861,8 +864,11 @@ class MAVLinkTriggerNode(object):
             else:
                 cleaned, superseded = self._cleanup_sampling_attempt(
                     sampling_context, reason)
-            if is_survey_drain_done:
-                self._stop_mission_injection_session(reason=reason, expected_source='auto_mission')
+            if is_survey_drain_done and not superseded:
+                injection_stopped = self._stop_mission_injection_session(
+                    reason=reason, expected_source='auto_mission',
+                    target_session_id=sampling_context.get('injection_session_id'))
+                cleaned = cleaned and injection_stopped
             if superseded:
                 # A newer owner is authoritative. Do not stop it or change mode.
                 if not sampling_context.get('started') and sampling_context.get('start_admission'):
@@ -1038,11 +1044,18 @@ class MAVLinkTriggerNode(object):
                 MissionState.SURVEYING,
                 "{:.1f}".format(getattr(self, "_survey_interval", 5.0)),
             )
+        progress = {}
+        phase = data.get('drain_phase')
+        if data.get('draining') and phase in ('draining_loop', 'flushing_oil') and data.get('running'):
+            progress['drain_phase'] = phase
+            remaining = _float_or_default(data.get('flush_remaining_s'), -1.0)
+            if math.isfinite(remaining) and remaining >= 0:
+                progress['flush_remaining_s'] = math.ceil(remaining)
         self._emit_request_event(reported.get('mavlink_request'), 'progress',
                                  reason=data.get('terminal_reason') or '',
                                  attempt_id=reported.get('attempt_id'),
                                  preflight_phase=data.get('preflight_phase') or '',
-                                 state=str(data.get('status', ''))[:40])
+                                 state=str(data.get('status', ''))[:40], **progress)
         status = str(data.get('status', '')).strip().lower()
         if status == 'finished':
             terminal = {'success': True, 'reason': 'finished'}
@@ -2616,24 +2629,38 @@ class MAVLinkTriggerNode(object):
             self._survey_thread.start()
         return True
 
-    def _request_survey_loiter(self):
+    def _request_survey_loiter(self, generation):
         """走航收到停止指令时在后台请求原地切 LOITER，失败时回退 HOLD。"""
         if getattr(self, 'set_mode_client', None) is None:
             return False
-        if not self.set_mode('LOITER'):
+
+        def still_in_auto():
+            with self.state_lock:
+                received = getattr(self, '_state_received_at', None)
+                return (getattr(self, '_survey_generation', None) == generation
+                        and received is not None and time.monotonic() - received <= 3.0
+                        and self._mavros_state_snapshot() == (True, True, 'AUTO'))
+        if not still_in_auto():
+            return False
+        if self.set_mode('LOITER'):
+            return True
+        if still_in_auto():
+            self._publish_status('survey_loiter_failed')
             return self.set_mode('HOLD')
-        return True
+        return False
 
     def _stop_survey(self, reason='survey_stop'):
         # State is claimed under state_lock and cleanup is attempt-scoped.
         # Never queue this behind a start RPC holding _sampling_control_lock.
         return self._stop_survey_locked(reason=reason)
 
-    def _stop_survey_locked(self, reason='survey_stop'):
+    def _stop_survey_locked(self, reason='survey_stop', expected_generation=None):
         """停止走航采样。"""
         drain_payload = None
         pre_cleaned_in_preflight = None
         with self.state_lock:
+            if expected_generation is not None and self._survey_generation != expected_generation:
+                return False
             if not self._survey_active:
                 rospy.logwarn("Survey not active")
                 return True
@@ -2680,6 +2707,12 @@ class MAVLinkTriggerNode(object):
                 self.current_sampling_context = None
                 self._prepared_automation_payload = None
 
+            generation = getattr(self, '_survey_generation', None)
+
+        if reason in ('survey_stop', 'mission_complete') and connected and armed and mode == 'AUTO':
+            threading.Thread(target=self._request_survey_loiter, args=(generation,),
+                             name='SurveyStopLoiter', daemon=True).start()
+
         if drain_payload is not None:
             config = self._load_config() or self._get_default_config()
             gate = self._survey_gate_config(config)
@@ -2693,12 +2726,6 @@ class MAVLinkTriggerNode(object):
             ok, res = self._call_control_transaction('automation_drain', drain_payload)
             drain_state = res.get('drain') if isinstance(res, dict) else None
             if ok and drain_state == 'draining':
-                if reason == 'survey_stop' and connected and armed and mode == 'AUTO':
-                    threading.Thread(
-                        target=self._request_survey_loiter,
-                        name='SurveyStopLoiter',
-                        daemon=True,
-                    ).start()
                 self._publish_status('survey_draining')
                 return True
 
@@ -2726,13 +2753,6 @@ class MAVLinkTriggerNode(object):
                 connected, armed, mode = self._mavros_state_snapshot()
             if drain_state == 'stopped_in_preflight':
                 pre_cleaned_in_preflight = bool(ok)
-
-        if reason == 'survey_stop' and connected and armed and mode == 'AUTO':
-            threading.Thread(
-                target=self._request_survey_loiter,
-                name='SurveyStopLoiter',
-                daemon=True,
-            ).start()
 
         # Pump cleanup owns both step motors and injection, scoped to the last
         # acquisition. A late Survey stop must never switch off a newer owner.
@@ -2763,7 +2783,9 @@ class MAVLinkTriggerNode(object):
                 outcome, result_reason = 'failed', 'control_stop_failed'
             elif pre_cleaned_in_preflight is not None:
                 outcome, result_reason = 'cancelled', ('mission_complete' if reason == 'mission_complete' else 'operator_stop')
-            elif context.get('continuous_survey') and context.get('measurement_started'):
+            elif drain_payload is not None and (not ok or drain_state != 'already_stopped' or drain_payload['reaction_lag_s'] > 0):
+                outcome, result_reason = 'failed', 'survey_drain_failed'
+            elif reason in ('mission_complete', 'survey_stop') and context.get('continuous_survey') and context.get('measurement_started'):
                 outcome = 'succeeded'
                 result_reason = 'mission_complete' if reason == 'mission_complete' else 'survey_completed'
             elif reason == 'mission_complete':
