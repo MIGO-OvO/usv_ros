@@ -69,6 +69,7 @@ if lib_dir not in sys.path:
 from command_generator import CommandGenerator, MOTOR_NAMES, COMMAND_TERMINATOR
 from automation_engine import AutomationEngine
 from injection_pump_worker import InjectionPumpWorker
+from payload_protocol import exact_id
 from automation_preflight import (AutomationPreflight, PreflightError, PreflightCancelled,
                                  normalize_preflight, involved_axes, load_zero_offsets)
 from runtime_hardware import CONFIG_FILE, hardware_to_pump_runtime_params
@@ -3408,6 +3409,19 @@ class PumpControlNode(object):
             return TriggerResponse(success=False, message=message)
         return None
 
+    @staticmethod
+    def _allows_manual_handoff(payload):
+        source = payload.get('source')
+        if source == 'web':
+            return True
+        request = payload.get('mavlink_request')
+        if not isinstance(request, dict) or not all(
+                exact_id(request.get(key)) for key in ('request', 'session', 'tcp_session')):
+            return False
+        return ((source == 'manual' and request.get('command') == 31010)
+                or (source == 'survey' and payload.get('continuous_survey') is True
+                    and request.get('command') == 31015))
+
     def _set_manual_mode(self, enabled):
         enabled = bool(enabled)
         if enabled and (self._automation_is_active() or self._calibration.get('active')):
@@ -3729,7 +3743,8 @@ class PumpControlNode(object):
         if action == 'automation_start':
             if payload.get('attempt_id') in self._cancelled_attempts:
                 return False, 'Automation attempt was cancelled before admission', rejected
-            if self.manual_mode_enabled and payload.get('source') != 'web':
+            handoff = self._allows_manual_handoff(payload)
+            if self.manual_mode_enabled and not handoff:
                 return False, 'pump manual mode enabled: disable pump manual mode', rejected
             if self._automation_is_active():
                 return False, 'Automation already running: stop current task first', rejected
@@ -3739,7 +3754,7 @@ class PumpControlNode(object):
             msg.data = json.dumps(config)
             if not self._steps_callback(msg):
                 return False, 'Invalid automation configuration: check sequence and pump settings', rejected
-            response = self._auto_start_callback(None)
+            response = self._auto_start_locked(None, manual_handoff=handoff)
             return response.success, response.message, dict(self.sampling_context, admission='owned')
 
         if action in ('automation_resume', 'automation_pause'):
@@ -4265,7 +4280,7 @@ class PumpControlNode(object):
         with self._action_scope(), self._control_lock:
             return self._auto_start_locked(req)
 
-    def _auto_start_locked(self, req):
+    def _auto_start_locked(self, req, *, manual_handoff=False):
         """启动自动化服务回调。"""
         if self._action_cancelled() or self._stop_requested:
             return TriggerResponse(success=False, message='cancelled by stop')
@@ -4273,10 +4288,10 @@ class PumpControlNode(object):
             return TriggerResponse(success=False, message='Controller fault %s; reconnect controller' % self._controller_fault)
         if self._calibration.get('active'):
             return TriggerResponse(success=False, message='Calibration is active')
-        rejected = (self._reject_if_manual_mode("Automation start")
-                    if self.sampling_context.get('source') != 'web' else None)
-        if rejected:
-            return rejected
+        if not manual_handoff:
+            rejected = self._reject_if_manual_mode("Automation start")
+            if rejected:
+                return rejected
         step_count = len(self.automation_engine.steps)
         if self._automation_is_active():
             rospy.logwarn("Automation start rejected: already running")

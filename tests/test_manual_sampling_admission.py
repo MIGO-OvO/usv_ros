@@ -1,6 +1,7 @@
 """Manual sampling uses real trigger RPCs, pump admission and scoped cleanup."""
 import json
 import threading
+import time
 import unittest
 from unittest.mock import Mock
 
@@ -50,6 +51,97 @@ class ManualSamplingAdmissionTests(unittest.TestCase):
         self.assertEqual(len(self.requests), 1)
         self.assertNotIn('PUMP:SET:60', self.commands)
 
+    def test_point_start_hands_off_manual_pumps_once_before_homing(self):
+        self.trigger.mavros_state.mode = 'MANUAL'
+        self.node.manual_mode_enabled = self.node.inject_pump_enabled = True
+        request = remote_command(self.trigger, 31010)
+        self.trigger._mavlink_cmd_rx_cb(request)
+        wait_commands(self.trigger)
+        self.assertTrue(self.trigger.is_sampling)
+        self.wait_phase('homing')
+        self.assertEqual(self.commands[:2], ['PIDQUERY', 'STOPALL'])
+        self.assertFalse(self.node.manual_mode_enabled)
+        self.assertFalse(self.node.inject_pump_enabled)
+        self.assertFalse(json.loads(self.pubs['/usv/manual_status'].messages[-1].data)['enabled'])
+        self.assertEqual(self.trigger.mavros_state.mode, 'MANUAL')
+        self.trigger._mavlink_cmd_rx_cb(request)
+        wait_commands(self.trigger)
+        self.assertEqual(self.commands.count('STOPALL'), 1)
+        self.assertEqual([action for action, _ in self.requests], ['automation_start'])
+
+    def test_point_start_without_stop_confirmation_keeps_manual_and_reports_failure(self):
+        self.node.manual_mode_enabled = True
+        self.node._confirm_all_outputs_stopped = Mock(return_value=False)
+        self.start_manual()
+        event, record = self.failed_result()
+        self.assertIn('Manual pump stop could not be confirmed', event['reason'])
+        self.assertTrue(event['cleanup_failed'])
+        self.assertEqual(record['cleanup_result']['cleanup'], 'failed')
+        self.assertTrue(self.node.manual_mode_enabled)
+        self.assertIsNone(self.node._preflight_thread)
+        self.assertFalse(self.trigger.is_sampling)
+        self.assertFalse(any(cmd.startswith(('PUMP:SET:', 'XE', 'YE', 'ZE', 'AE')) for cmd in self.commands))
+
+    def test_stop_during_point_handoff_prevents_late_preparation(self):
+        self.node.manual_mode_enabled = True
+        waiting = threading.Event()
+        cancel = self.node._action_cancel
+
+        def delayed_confirmation():
+            waiting.set()
+            return cancel.wait(2)
+
+        self.node._confirm_all_outputs_stopped = Mock(side_effect=delayed_confirmation)
+        self.trigger._mavlink_cmd_rx_cb(remote_command(self.trigger, 31010))
+        self.assertTrue(waiting.wait(2))
+        self.trigger._mavlink_cmd_rx_cb(remote_command(self.trigger, 31011))
+        wait_commands(self.trigger)
+        self.assertTrue(cancel.is_set())
+        self.assertTrue(self.node.manual_mode_enabled)
+        self.assertIsNone(self.node._preflight_thread)
+        self.assertFalse(self.trigger.is_sampling)
+        self.node.automation_engine.start.assert_not_called()
+
+    def test_operator_continuous_survey_hands_off_manual_pumps(self):
+        self.node.manual_mode_enabled = True
+        self.trigger_module.rospy.is_shutdown = lambda: False
+        self.trigger_module.rospy.sleep = time.sleep
+        admitted = threading.Event()
+        control = self.control
+
+        def observe_start(**request):
+            response = control(**request)
+            if request['action'] == 'automation_start' and response.success:
+                admitted.set()
+            return response
+
+        self.control = observe_start
+        self.trigger._mavlink_cmd_rx_cb(remote_command(self.trigger, 31015))
+        wait_commands(self.trigger)
+        self.addCleanup(self.trigger._survey_thread.join, 2)
+        self.addCleanup(self.trigger._stop_survey)
+        self.assertTrue(admitted.wait(2))
+        self.wait_phase('homing')
+        self.assertEqual(self.commands[:2], ['PIDQUERY', 'STOPALL'])
+        self.assertFalse(self.node.manual_mode_enabled)
+
+    def test_unattended_or_unmatched_start_cannot_take_over_manual_pumps(self):
+        self.node.manual_mode_enabled = True
+        request = self.trigger_module.request_context(4, 75, 1, 31010, 254, 190)
+        for source, identity in [('manual', None), ('manual', dict(request, session=0)),
+                                 ('manual', dict(request, command=31015)),
+                                 ('fcu', request), ('waypoint', request),
+                                 ('survey', dict(request, command=31015))]:
+            with self.subTest(source=source, identity=identity):
+                ok, reason, result = self.node._execute_control_action('automation_start', {
+                    'source': source, 'mavlink_request': identity, 'attempt_id': 'unattended',
+                    'steps': [{'X': {'enable': 'E'}}], 'sample_id': 1})
+                self.assertFalse(ok)
+                self.assertIn('pump manual mode', reason)
+                self.assertEqual(result['admission'], 'rejected')
+                self.assertTrue(self.node.manual_mode_enabled)
+                self.assertFalse(self.commands)
+
     def test_name_token_is_frozen_through_trigger_and_pump_context(self):
         self.config['recording'] = {'sample_names': {'123456': '湖心'}}
         self.trigger._mavlink_cmd_rx_cb(remote_command(self.trigger, 31010, param1=123456))
@@ -81,7 +173,7 @@ class ManualSamplingAdmissionTests(unittest.TestCase):
     def test_pre_admission_rejections_keep_first_reason_with_empty_or_old_owner(self):
         for owner, fault, manual, invalid, expected in (
                 (None, 'watchdog_tripped', False, False, 'watchdog_tripped'),
-                ('old', None, True, False, 'pump manual mode'),
+                ('old', None, True, True, 'configuration'),
                 ('old', None, False, True, 'configuration')):
             with self.subTest(owner=owner, expected=expected):
                 self.node.sampling_context = {'attempt_id': owner}

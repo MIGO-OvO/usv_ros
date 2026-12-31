@@ -51,15 +51,21 @@ class WebAutomationHandoffTests(unittest.TestCase):
         self.assertEqual(self.commands, ['PIDQUERY', 'STOPALL'])
         self.node.automation_engine.start.assert_not_called()
 
-    def test_invalid_or_unready_start_keeps_manual_mode_and_never_moves(self):
+    def test_invalid_start_keeps_manual_mode_and_never_moves(self):
         self.node.manual_mode_enabled = True
         self.assertFalse(self.start(pid_precision='invalid')[0])
         self.assertTrue(self.node.manual_mode_enabled)
         self.assertFalse(self.commands)
+
+    def test_cold_detector_allows_handoff_but_blocks_formal_measurement(self):
+        self.node.manual_mode_enabled = True
         with patch.object(self.node, '_real_measurement_ready', return_value=False):
-            self.assertFalse(self.start()[0])
-        self.assertTrue(self.node.manual_mode_enabled)
-        self.assertFalse(self.commands)
+            self.assertTrue(self.start()[0])
+            self.join()
+        self.assertEqual(self.commands[:2], ['PIDQUERY', 'STOPALL'])
+        self.assertFalse(self.node.manual_mode_enabled)
+        self.assertEqual(self.node._terminal_reason, 'spectrometer_not_ready')
+        self.node.automation_engine.start.assert_not_called()
 
     def test_stop_preempts_manual_handoff_and_no_late_preflight_can_start(self):
         self.node.manual_mode_enabled = True
